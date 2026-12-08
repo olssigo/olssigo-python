@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77"]   # `license` as an SPDX expression
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "olssigo"
+dynamic = ["version"]   # olssigo.__version__ — the one place it is written
+description = "Read a page with its map, inside the scraper you already have."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [{ name = "Olssigo" }]
+keywords = ["scraping", "web scraping", "html", "extraction", "browser extension", "olssigo"]
+dependencies = ["selectolax>=1.0.2,<2"]   # the HTML5 parser (Lexbor)
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Internet :: WWW/HTTP :: Indexing/Search",
+  "Topic :: Software Development :: Libraries",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://olssigo.com"
+Source = "https://github.com/olssigo/olssigo-python"
+Issues = "https://github.com/olssigo/olssigo-python/issues"
+
+# A TOML table runs until the next header — keep every [project] key above this line.
+[tool.setuptools.dynamic]
+version = { attr = "olssigo.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["olssigo*"]
+
+[tool.setuptools.package-data]
+olssigo = ["py.typed", "capture.js"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B"]
+
+[tool.mypy]
+python_version = "3.10"
+packages = ["olssigo"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true

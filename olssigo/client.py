@@ -1,0 +1,970 @@
+"""`Olssigo` — the client you put in your scraper, and the only part of the SDK that talks to the server.
+
+`maps()` loads the page list and map files into the cache; `read` · `fetch_plan` · `schema` · `map` · `spare_maps` ·
+`options` · `capture_script` then work from it without the server. Only `maps()` and the rebuild calls (`rebuild` ·
+`rebuild_result` · `adopt` · `revert`) send requests. The HTML you read is never sent.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import functools
+import hashlib
+import inspect
+import json
+import logging
+import os
+import pickle
+import threading
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, TypeVar, Union, cast
+import urllib.parse
+
+from olssigo import settings
+from olssigo.cache import DiskCache
+from olssigo.constants import AutoReplace, LogLevel, Verdict
+from olssigo.errors import NoCredits, NoMap, ReadError, RescanRefused, RevertRefused, ServerUnavailable
+from olssigo.events import Event
+from olssigo.maps import Map, MapLike, _home, _identity, _Maps
+from olssigo.options import PageOptions
+from olssigo.reader import Document, _node, newer_version, too_new, without_pagination
+from olssigo.rebuilding import _Rebuilds
+from olssigo.results import NOT_OK, Page, Rebuild, no_map, page_of, rebuilt
+from olssigo.rescan import Ticket
+from olssigo.spares import choose_spare
+from olssigo.plan import FetchPlan, Schema
+from olssigo.store import _Cache
+from olssigo.thresholds import Thresholds, thresholds_of
+from olssigo.wire import Transport, _Answer, _Wire, urllib_transport
+
+__all__ = ["Olssigo", "Transport"]
+
+log = logging.getLogger("olssigo")
+
+_UNSET = object()
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+def _public(call: _F) -> _F:
+    """A public call: an answer of the server the SDK's own code left unhandled leaves as an `olssigo.errors` error,
+    never as one of the request layer's own."""
+    @functools.wraps(call)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return call(*args, **kwargs)
+        except _Answer as err:
+            raise err.public() from None
+    return cast(_F, guarded)
+
+# log level name → logging level, and its rank (`log_level` keeps the lines at or above it)
+_LEVELS = {"info": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
+_RANK = {"info": 0, "warning": 1, "error": 2}
+_handler_lock = threading.Lock()
+
+
+def _log_level(value: Any) -> LogLevel:
+    try:
+        return LogLevel(value.value if isinstance(value, LogLevel) else value)
+    except ValueError:
+        raise ValueError(f"log_level is one of {', '.join(repr(level.value) for level in LogLevel)}, "
+                         f"not {value!r}") from None
+
+
+def _say(level: int, line: str) -> None:
+    """Log one line; add a stderr handler only when the app has set up no logging of its own."""
+    if not log.hasHandlers():
+        with _handler_lock:
+            if not log.hasHandlers():
+                handler = logging.StreamHandler()
+                handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+                log.addHandler(handler)
+                if log.level == logging.NOTSET:
+                    log.setLevel(logging.INFO)          # log_level already filtered the lines
+    log.log(level, line)
+
+
+def _page_of(page: Any) -> Tuple[Optional[str], Optional[str]]:
+    """(Page ID, alias) of a map or a page-list line; (None, None) for a map file."""
+    line = page.head if isinstance(page, Map) else page
+    if not isinstance(line, Mapping):
+        return None, None
+    return line.get("page_id"), line.get("alias")
+_ASYNC = ("rebuild runs the capture script with a sync Playwright page or a Selenium driver — for an async page or "
+          "another browser, run olssigo.capture_script(map) there and pass what it returns to rebuild()")
+
+
+def _verdicts(words: Any) -> Tuple[Verdict, ...]:
+    """Validate `raise_on`: not-ok verdicts as `Verdict` constants or their text."""
+    if isinstance(words, str):
+        words = (words,)
+    given = tuple(words or ())
+    wrong = [w for w in given if not isinstance(w, str) or w not in NOT_OK]
+    if wrong:
+        raise ValueError(f"raise_on takes {', '.join(NOT_OK)} — not {', '.join(map(repr, wrong))}")
+    return tuple(Verdict(w) for w in given)
+
+
+def _auto(value: Any) -> AutoReplace:
+    """Validate `auto_replace`: an `AutoReplace` constant, its text, or a bool."""
+    if value is True:
+        return AutoReplace.ALWAYS
+    if value is False:
+        return AutoReplace.NEVER
+    if isinstance(value, str):
+        try:
+            return AutoReplace(value)
+        except ValueError:
+            pass
+    raise ValueError(f"auto_replace is one of {', '.join(a.value for a in AutoReplace)} (or False · True), "
+                     f"not {value!r}")
+
+
+def _internal(auto: AutoReplace) -> Any:
+    """The form the rebuilding code takes: False, True or "same_keys"."""
+    return {AutoReplace.NEVER: False, AutoReplace.ALWAYS: True, AutoReplace.SAME_KEYS: "same_keys"}[auto]
+
+
+def _flag(value: Any, name: str) -> bool:
+    """Validate an on/off setting: True or False only."""
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} is True or False, not {value!r}")
+    return value
+
+
+def _store(cache: Any) -> Any:
+    """Validate `cache=`: None (the default folder), a folder (text or `os.PathLike`), or a store with `get` · `put` ·
+    `delete`."""
+    if cache is None:
+        return DiskCache(os.path.expanduser(settings.CACHE_DIR))
+    if isinstance(cache, (str, os.PathLike)):
+        return DiskCache(os.path.expanduser(os.fspath(cache)))
+    missing = [m for m in ("get", "put", "delete") if not callable(getattr(cache, m, None))]
+    if missing:
+        raise TypeError(f"cache is a folder or a store with get(name) · put(name, value) · delete(name) — "
+                        f"{type(cache).__name__} has no {missing[0]}")
+    return cache
+
+
+def _server_side(given: Any, call: str) -> None:
+    """A map file (dict) cannot name a page on the server."""
+    if isinstance(given, Mapping) and not given.get("page_id") and ("meta" in given or "extract" in given):
+        raise ValueError(f"{call}() needs a page the server knows — a line of maps(), a Page ID, an alias, a map id "
+                         "or an address, not a map file")
+
+
+def _raw(the_map: Any) -> Mapping[str, Any]:
+    return the_map.raw if isinstance(the_map, Map) else the_map
+
+
+def _wait(value: Any) -> float:
+    seconds = float(value)
+    if seconds < 0:
+        raise ValueError(f"wait is seconds (0 or more), not {value!r}")
+    return seconds
+
+
+class Olssigo:
+    """The Olssigo client: `read` what you fetched, `fetch_plan` · `schema` before you fetch, `rebuild` a map that
+    stopped fitting. A page is given the same way everywhere (`map`): a line of `maps()`, a Page ID, an alias, a map id,
+    an address, or a map file (dict — for the calls that need no server).
+
+    Args:
+        api_key: Your API key (required; never read from the environment).
+        base_url: Another server, e.g. a local stack.
+        cache: Where maps are kept — `~/.olssigo` by default, a folder (text or `os.PathLike`), `MemoryCache()` for
+            nothing on disk, or any object with `get` · `put` · `delete` holding JSON values.
+        transport: Your HTTP function, `(method, url, headers, body, timeout) -> (status, headers, body)`.
+        timeout: Seconds to wait for one answer from the server.
+        log_level: Which events are logged on the `olssigo` logger (default `WARNING`). Every call also returns
+            its events (`page.events` · `result.events` · `maps().events`).
+        raise_on: Verdicts to raise as exceptions, e.g. `("stale", "gone")`.
+        spares: Read with the page's spare maps when the current one no longer fits.
+        pagination: Read the map's pagers — False when the map caught a wrong one (no `next_page`, no "pager gone").
+        list_headers: Give the list headers in the result — False leaves them out (the verdict and the rows stay).
+        thresholds: The verdict's thresholds, `Thresholds(...)` (the shared rule table's by default).
+        auto_replace: Adopt a rebuilt map that passed the check — False (you adopt), True, or `"same_keys"`
+            (only when every key carries over).
+        wait: Seconds `rebuild` waits for the server; 0 submits and returns `pending`.
+        pages: `PageOptions` for single pages. A call's argument wins, then the page's `PageOptions`, then the
+            defaults given here.
+
+    Creating one makes no request. One instance may be shared by many threads, and passed to other processes
+    (pickled with what it has loaded).
+    """
+
+    def __init__(self, api_key: str, *, base_url: Optional[str] = None,
+                 cache: Any = None, transport: Optional[Transport] = None,
+                 timeout: Optional[float] = None, log_level: Any = settings.LOG_LEVEL,
+                 raise_on: Iterable[str] = settings.RAISE_ON, spares: bool = settings.SPARES,
+                 pagination: bool = settings.PAGINATION, list_headers: bool = settings.LIST_HEADERS,
+                 thresholds: Optional[Thresholds] = None, auto_replace: Any = settings.AUTO_REPLACE,
+                 wait: float = settings.RESCAN_WAIT_SECONDS, pages: Iterable[PageOptions] = ()) -> None:
+        if api_key is None or api_key == "":
+            raise ValueError("api_key is required — make one in the console's API key page")
+        if not isinstance(api_key, str):
+            raise TypeError(f"api_key is a string, not {type(api_key).__name__}")
+        url = (base_url or settings.API_URL).rstrip("/")
+        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+            raise ValueError(f"base_url must be an http(s) URL, not {url!r}")
+        cache = _store(cache)
+        self.base_url = url
+        self.log_level = _log_level(log_level)
+        self.raise_on = _verdicts(raise_on)
+        self.spares = _flag(spares, "spares")
+        self.pagination = _flag(pagination, "pagination")
+        self.list_headers = _flag(list_headers, "list_headers")
+        self.thresholds = thresholds_of(thresholds)
+        self.auto_replace = _auto(auto_replace)
+        self.wait = _wait(wait)
+        self.pages = _page_options(pages)
+        self._unmatched: Set[int] = set()          # PageOptions already warned about
+        account = hashlib.sha256(f"{url}\n{api_key}".encode("utf-8")).hexdigest()[:20]
+        self._wire = _Wire(url, api_key, transport or urllib_transport,
+                           timeout=None if timeout is None else float(timeout))
+        self._cache = _Cache(cache, account, self._warning)
+        # page key → the spare map id that fit last; `read` tries it first
+        self._fits: Dict[str, str] = {}
+        self._fits_lock = threading.Lock()
+        # per thread: the current call's gathered events and its page
+        self._calls = threading.local()
+        self._maps = _Maps(self)
+        self._rebuilds = _Rebuilds(self, self._maps)
+        self._given = dict(base_url=url, cache=cache, transport=transport, timeout=timeout, log_level=log_level,
+                           raise_on=raise_on, spares=spares, pagination=pagination, list_headers=list_headers,
+                           thresholds=thresholds, auto_replace=auto_replace,
+                           wait=wait, pages=pages)
+
+    def __getstate__(self) -> Dict[str, Any]:
+        """What another process needs: the settings, the cache and the loaded page list — locks, per-thread state and
+        request pacing are made anew there."""
+        given = dict(self._given, cache=self._cache.store)
+        for name in ("transport", "cache"):
+            try:
+                pickle.dumps(given[name])
+            except Exception:  # noqa: BLE001 — any reason it cannot be pickled
+                raise TypeError(f"this Olssigo cannot be passed to another process: its {name} "
+                                f"({type(given[name]).__name__}) cannot be pickled — make one Olssigo in each "
+                                "process, or give one that can be pickled") from None
+        kit = self._maps._kit
+        return {"api_key": self._wire.api_key, "given": given, "state": kit.state if kit is not None else None}
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__init__(state["api_key"], **state["given"])  # type: ignore[misc]
+        if state.get("state") is not None:
+            self._maps._swap(state["state"])
+
+    @property
+    def cache(self) -> Any:
+        """Where maps are kept — a `MemoryCache` when the folder could not be written."""
+        return self._cache.store
+
+    def __repr__(self) -> str:
+        return f"Olssigo(base_url={self.base_url!r}, cache={self.cache!r})"
+
+    # ── reading ─────────────────────────────────────────────────────────────────────────────────────────────────────
+    @_public
+    def read(self, html: Union[str, bytes], url: Optional[str] = None, *, status: Optional[int] = None,
+             headers: Optional[Mapping[str, str]] = None, final_url: Optional[str] = None, rendered: bool = False,
+             page_no: int = 1, map: Any = None, raise_on: Optional[Iterable[str]] = None,
+             spares: Optional[bool] = None, pagination: Optional[bool] = None, list_headers: Optional[bool] = None,
+             thresholds: Optional[Thresholds] = None) -> Page:
+        """Read `html` fetched from `url` with the map for that address (or `map`) and return a `Page`.
+
+        Args:
+            html: Text, or the raw bytes (decoded by BOM, the Content-Type charset, `<meta charset>`, the map's
+                charset, then UTF-8).
+            status, headers: The response, when known — used for `gone` · `unavailable` · `blocked`.
+            final_url: Where redirects ended; another page than the map's is `moved`. When no map covers `url`
+                but one covers `final_url`, that map reads it.
+            rendered: The HTML came from a browser.
+            page_no: Page number in a paged list; from 2 on, record counts are not compared with the scan.
+            map: Read with this page's map instead of finding one by `url` — a line of `maps()`, a Page ID, an alias,
+                a map id, an address, or a map file (dict; no `PageOptions`). Without `url`, the page's address
+                (`PageOptions.url`, else the saved one). `url` or `map` is needed.
+            raise_on, spares, pagination, list_headers, thresholds: Override the defaults for this read.
+
+        No request is sent: the map comes from what `maps()` loaded (in this process, else in the cache folder).
+        A page whose map file is not loaded is `no_map` with a `map_not_loaded` event — call `maps()` with its
+        group. A `stale` map is retried with the page's spare maps. A page whose map is newer than this SDK reads
+        is read with a spare it reads, else `no_map` (a `map_too_new` event either way). Page problems are the
+        verdict, not exceptions, unless listed in `raise_on` (the exception's `result` is the `Page`).
+
+        Raises:
+            UnknownMapVersion (only for a map file you pass, `map=dict`), ValueError, TypeError.
+        """
+        if url is None and map is None:
+            raise TypeError("read() needs the address (url=) or the page (map=), or both")
+        raise_on = None if raise_on is None else _verdicts(raise_on)          # validate before any work
+        thresholds = thresholds_of(thresholds)
+        spares = None if spares is None else _flag(spares, "spares")
+        pagination = None if pagination is None else _flag(pagination, "pagination")
+        list_headers = None if list_headers is None else _flag(list_headers, "list_headers")
+        with self._call() as events:
+            if map is None:
+                the_map, why, candidates = self._lookup(cast(str, url), None)
+                if the_map is None and not candidates and final_url and final_url != url:
+                    the_map, _, _ = self._lookup(final_url, None)    # redirected to a page that has a map
+            else:
+                the_map, why, candidates = self._find(map)
+            mine = self._options_of_map(the_map)
+            # no address but `map` itself — only when it is one (a Page ID or alias is not)
+            url = url or self._address_of(the_map, mine) or \
+                (map if isinstance(map, str) and map.lower().startswith(("http://", "https://")) else None)
+            raising = _pick(raise_on, mine, "raise_on", self.raise_on)
+            use_spares = _pick(spares, mine, "spares", self.spares)
+            limits = _pick(thresholds, mine, "thresholds", self.thresholds)
+            paged = _pick(pagination, mine, "pagination", self.pagination)
+            heads = _pick(list_headers, mine, "list_headers", self.list_headers)
+            with self._call(the_map):
+                if the_map is None:
+                    result, page = None, no_map(url, why, page_no, candidates)
+                else:
+                    result = self._read(html, the_map, url or "", use_spares,
+                                        dict(status=status, headers=headers, final_url=final_url, page_no=page_no,
+                                             rendered=rendered, thresholds=limits.to_dict() if limits else None,
+                                             pagination=paged,
+                                             list_headers=heads))
+                    if result is None:                 # newer than this SDK reads, and no spare it reads
+                        page = no_map(url, too_new(newer_version(_raw(the_map))), page_no)
+                    else:
+                        page = page_of(result, status=status, headers=headers, page_key=_identity(the_map)[1],
+                                       page_id=_page_id(the_map))
+            page["events"] = list(events)
+        if page.verdict in raising:
+            _raise(page, result, status=status, headers=headers, final_url=final_url)
+        return page
+
+    def _read(self, html: Union[str, bytes], the_map: MapLike, url: str, use_spares: bool,
+              kwargs: Dict[str, Any]) -> Any:
+        """Read with the current map; on `stale`, try the spares (the last one that fit first). A current map newer
+        than this SDK reads is skipped for the spares it reads — None when there are none."""
+        from olssigo import reader
+        key = the_map.page.key if isinstance(the_map, Map) else _identity(the_map)[1]
+        current_id = the_map.id if isinstance(the_map, Map) else _identity(the_map)[0]
+
+        def attempt(m: MapLike) -> Tuple[Any, List[Event]]:
+            seen: List[Event] = []
+            if not kwargs["pagination"]:
+                m = self._unpaged(m)
+            return reader.read(html, m, url, check=False, on_event=seen.append, **kwargs), seen
+
+        def done(result: Any, seen: List[Event], map_id: Optional[str], role: str) -> Any:
+            _used(result, map_id, role)
+            for e in seen:
+                self._emit(e)
+            return result
+
+        if isinstance(the_map, Map) and newer_version(the_map.raw) is not None:
+            self._map_too_new(the_map.head or {}, newer_version(the_map.raw))
+            readable = []
+            for head in the_map.spares if use_spares else []:
+                spare = self._maps.spare_map(the_map, head["map_id"], head)
+                if spare is not None and newer_version(spare.raw) is None:
+                    spare_result, spare_seen = attempt(spare)
+                    readable.append(dict(head, verdict=spare_result["page"]["verdict"],
+                                         _read=(spare, spare_result, spare_seen)))
+            if not readable:
+                return None
+            chosen = choose_spare(readable) or readable[0]["map_id"]
+            spare, spare_result, spare_seen = next(t for t in readable if t["map_id"] == chosen)["_read"]
+            return self._spare_used(done, spare_result, spare_seen, the_map, spare)
+        remembered = self._fits.get(key) if key and use_spares else None
+        if remembered and remembered != current_id and isinstance(the_map, Map):
+            spare = self._maps.spare_map(the_map, remembered)
+            if spare is not None:
+                result, seen = attempt(spare)
+                if result["page"]["verdict"] == "ok":
+                    return self._spare_used(done, result, seen, the_map, spare)
+            self._remember_fit(key, None)
+        result, seen = attempt(the_map)
+        if result["page"]["verdict"] != "stale":
+            if use_spares:
+                self._remember_fit(key, None)
+            return done(result, seen, current_id, "current")
+        if isinstance(the_map, Map) and use_spares:
+            tried = []
+            for head in the_map.spares:
+                spare = self._maps.spare_map(the_map, head["map_id"], head)
+                if spare is None:
+                    tried.append(dict(head, verdict=None))
+                    continue
+                spare_result, spare_seen = attempt(spare)
+                tried.append(dict(head, verdict=spare_result["page"]["verdict"],
+                                  _read=(spare, spare_result, spare_seen)))
+            chosen = choose_spare(tried)
+            if chosen is not None:
+                pick = next(t for t in tried if t["map_id"] == chosen)
+                spare, spare_result, spare_seen = pick["_read"]
+                return self._spare_used(done, spare_result, spare_seen, the_map, spare)
+        return done(result, seen, current_id, "current")
+
+    def _unpaged(self, the_map: MapLike) -> MapLike:
+        """The map without its pagers — made once per map id in the loaded snapshot (a map file never changes)."""
+        if not isinstance(the_map, Map):
+            return without_pagination(the_map)
+        copies = self._maps.kit().unpaged
+        found = copies.get(the_map.id or "")
+        if found is None or found.head != the_map.head:
+            found = Map(without_pagination(the_map.raw), the_map.head)
+            if the_map.id:
+                copies[the_map.id] = found
+        return found
+
+    def _spare_used(self, done: Callable[..., Any], result: Any, seen: List[Event], the_map: Map, spare: Map) -> Any:
+        self._remember_fit(the_map.page.key, spare.id)
+        self._event("spare_used", the_map.id, (f"read with spare {spare.id}",),
+                    data={"spare_map_id": spare.id, "current_map_id": the_map.id})
+        return done(result, seen, spare.id, "spare")
+
+    def _remember_fit(self, key: Optional[str], map_id: Optional[str]) -> None:
+        if not key:
+            return
+        with self._fits_lock:
+            if map_id is None:
+                self._fits.pop(key, None)
+            else:
+                self._fits[key] = map_id
+
+    @_public
+    def fetch_plan(self, map: Any) -> Optional[FetchPlan]:
+        """How to fetch the page — the map's fetch hints: `mode` (`FetchMode.HTTP` · `BROWSER` · `UNKNOWN`), what to
+        wait for in a browser, the viewport and languages, the delay between requests, robots.txt, sign-in, proxy, bot
+        protection and the pager (`pages()` gives a numbered pager's addresses). None when no map covers it.
+
+        Measured once in the map maker's browser — from your address or region it may differ. The SDK never fetches
+        with it. No request is sent.
+        """
+        from olssigo.plan import fetch_plan_of
+        with self._call():
+            the_map = self._usable(self._find(map)[0])
+            if the_map is None:
+                return None
+            mine = self._options_of_map(the_map)
+            return fetch_plan_of(_raw(the_map), self._address_of(the_map, mine),
+                                 pagination=_pick(None, mine, "pagination", self.pagination))
+
+    @_public
+    def schema(self, map: Any) -> Optional[Schema]:
+        """What reading with the page's map gives, before you read: per unit its key, kind, name, fields, the columns
+        of a row of `records()` (in order), the counts at scan time and the pager. None when no map covers it. No
+        request is sent."""
+        from olssigo.plan import schema_of
+        with self._call():
+            the_map = self._usable(self._find(map)[0])
+            if the_map is None:
+                return None
+            mine = self._options_of_map(the_map)
+            return schema_of(_raw(the_map), list_headers=_pick(None, mine, "list_headers", self.list_headers),
+                             pagination=_pick(None, mine, "pagination", self.pagination))
+
+    @_public
+    def map(self, map: Any) -> Optional[Dict[str, Any]]:
+        """A copy of the page's current map file (JSON), or None when there is no such map. Several maps on an
+        address's path is a `ValueError`. No request is sent."""
+        with self._call():
+            found = self._one(map)
+        return json.loads(json.dumps(_raw(found))) if found is not None else None
+
+    @_public
+    def spare_maps(self, map: Any) -> List[Dict[str, Any]]:
+        """Copies of the page's spare map files (its other extractions), newest first — what `maps()` loaded. Empty
+        when there are none. No request is sent."""
+        with self._call():
+            found = self._one(map)
+            if not isinstance(found, Map):
+                return []
+            spares = [self._maps.spare_map(found, head["map_id"], head) for head in found.spares]
+        return [json.loads(json.dumps(s.raw)) for s in spares if s is not None]
+
+    @_public
+    def maps(self, *, group: Optional[str] = None) -> "MapList":
+        """Load your pages that have a map from the server and return them as a `MapList` of `MapLine`.
+
+        Each line has `page_id` · `url` · `alias` · `page_key` · `map_id` · `job_id` · `extracted_at` · `group` ·
+        `options`. `url` is the page's `PageOptions.url` when given, else its saved address.
+
+        The page list comes whole; map files (current and spare) only for `group` and its subgroups (a group id from
+        the console, or `"default"`; all pages when None), and only those not cached yet. The list is asked again
+        only after the interval the server gives (kept in the cache folder, so other processes sharing it wait too);
+        within it, nothing is sent but the missing map files. A page whose current map changed gets a
+        `map_refreshed` event in `.events`. An unknown group is a `ValueError`. With no answer from the server, or
+        when it asks to wait, the maps already loaded are used (`cached_maps` · `throttled`).
+        """
+        if group is not None and (not isinstance(group, str) or not group):
+            raise ValueError(f"group is a group id from the console or \"default\", not {group!r}")
+        with self._call() as events:
+            lines = self._maps.lines(group)
+            out = MapList()
+            for line, home in lines:
+                mine = self._options_of_line(line) or PageOptions(line.get("page_id") or line.get("page_key") or "?")
+                plain = _line_of(line, home)
+                if mine.url:
+                    plain["url"] = mine.url
+                out.append(MapLine.of(plain, mine))
+        out.events = list(events)
+        return out
+
+    @_public
+    def options(self, map: Any) -> PageOptions:
+        """A page's `PageOptions`; one with every value `None` when you gave none.
+
+        `map` is a line of `maps()`, a Page ID, an alias, a map id, or an address (several maps on its path is a
+        `ValueError`).
+        """
+        page = map
+        if isinstance(page, MapLine):
+            return page.options
+        with self._call():
+            if isinstance(page, str) and page.lower().startswith(("http://", "https://")):
+                found, candidates, missing = self._maps.locate(page)
+                if found is None and len(candidates) > 1:
+                    raise ValueError(f"several maps on this path ({', '.join(candidates)}) — give the page's Page ID "
+                                     "or alias")
+                if found is None and missing is None:
+                    raise ValueError(f"no map for {page}")
+                line: Optional[Mapping[str, Any]] = found.head if found is not None else missing
+            elif isinstance(page, Mapping) and page.get("page_id"):
+                line = page
+            elif isinstance(page, str) and page:
+                line = self._maps.line_of_page(page) if _is_page_id(page) else None
+                if line is None and not _is_page_id(page):
+                    lines = self._maps.lines_with_alias(page)
+                    if len(lines) > 1:
+                        raise ValueError(_several_aliased(page, lines))
+                    line = lines[0] if lines else self._maps.by_id(page)
+                if line is None:                      # a page not scanned yet
+                    return next((p for p in self.pages if p.page == page), None) or PageOptions(page)
+            else:
+                raise TypeError("options() takes a line of maps(), a Page ID, an alias, a map id or an address")
+            return self._options_of_line(line) or PageOptions((line or {}).get("page_id") or "?")
+
+    # ── rebuilding a map ────────────────────────────────────────────────────────────────────────────────────────────
+    @_public
+    def rebuild(self, browser: Any, *, map: Any = None, url: Optional[str] = None, wait: Optional[float] = None,
+                auto_replace: Any = None) -> Rebuild:
+        """Rebuild the map of a page that no longer fits: capture, submit, wait, check, adopt. Returns a `Rebuild`.
+
+        `browser` is a Playwright sync page or a Selenium driver on the page, or what `capture_script(map)` returned
+        in another browser. `map` names the page (else it is found by the address); pass `url` only when the browser
+        cannot tell it. Only the captured nodes, address, viewport and
+        scroll are sent — never the HTML. A rebuild that is not submitted is `skipped` with a reason, not an
+        exception. `wait` · `auto_replace` override the defaults for this call.
+        """
+        auto_replace = None if auto_replace is None else _auto(auto_replace)  # validate before any work
+        wait = None if wait is None else _wait(wait)
+        _server_side(map, "rebuild")
+        with self._call() as events:
+            done = self._rebuild(browser, url, map, wait, auto_replace)
+        return dataclasses.replace(done, events=tuple(events))
+
+    def _rebuild(self, page: Any, url: Optional[str], map: Any, wait: Optional[float], auto_replace: Any) -> Rebuild:
+        where = url or _address(page)
+        if not where:
+            raise ValueError("the page did not say its address — pass url=")
+        the_map, why, candidates = self._lookup(where, None) if map is None else self._find(map)
+        if the_map is None:
+            self._event("rescan_skipped", None, (why,), data={"reason": "no_map", "candidates": candidates})
+            return Rebuild("skipped", reason="no_map")
+        if isinstance(the_map, Map) and newer_version(the_map.raw) is not None:
+            self._map_too_new(the_map.head or {}, newer_version(the_map.raw))
+            with self._call(the_map):
+                self._event("rescan_skipped", the_map.id, ("this page's map is newer than this SDK reads — upgrade "
+                                                           "olssigo",), data={"reason": "sdk_too_old"})
+            return Rebuild("skipped", reason="sdk_too_old", previous_map_id=the_map.id, page_id=_page_id(the_map))
+        mine = self._options_of_map(the_map)
+        auto = _pick(auto_replace, mine, "auto_replace", self.auto_replace)
+        budget = _pick(wait, mine, "wait", self.wait)
+        with self._call(the_map):
+            captured = page if isinstance(page, Mapping) else self._capture(page, the_map)
+            skipped: Dict[str, Any] = dict(previous_map_id=_identity(the_map)[0], page_id=_page_id(the_map))
+            try:
+                ticket = self._rebuilds.rescan(captured, the_map)
+            except RescanRefused as err:
+                return Rebuild("skipped", reason=err.reason, **skipped)
+            except NoCredits:
+                return Rebuild("skipped", reason="no_credits", **skipped)
+            except ServerUnavailable:
+                return Rebuild("skipped", reason="server", **skipped)
+            return rebuilt(self._rebuilds.rescan_result(ticket, budget, auto_replace=_internal(auto)))
+
+    def _capture(self, page: Any, the_map: MapLike) -> Mapping[str, Any]:
+        """Run the capture script via Playwright `evaluate` or Selenium `execute_script`."""
+        spec = self._rebuilds.rescan_spec(the_map)
+        evaluate = getattr(page, "evaluate", None)
+        if callable(evaluate):
+            if inspect.iscoroutinefunction(evaluate):
+                raise TypeError(_ASYNC)
+            viewport = spec.viewport
+            if viewport and callable(getattr(page, "set_viewport_size", None)) and \
+                    getattr(page, "viewport_size", None) != viewport:
+                page.set_viewport_size(dict(viewport))            # captured positions and sizes depend on it
+            out = evaluate(spec.script)
+        elif callable(getattr(page, "execute_script", None)):
+            out = page.execute_script("return " + spec.script)    # WebDriver waits for the script's promise
+        else:
+            raise TypeError("rebuild takes a Playwright sync page, a Selenium driver, or what capture_script(map) "
+                            f"returned — not {type(page).__name__}")
+        if inspect.isawaitable(out):
+            close = getattr(out, "close", None)
+            if callable(close):
+                close()
+            raise TypeError(_ASYNC)
+        if not isinstance(out, Mapping):
+            raise ValueError("the capture script gave back nothing usable — is the browser on the page?")
+        return out
+
+    @_public
+    def capture_script(self, map: Any) -> Optional[str]:
+        """The capture script for the page's map, or None when no map covers it (or it is newer than this SDK
+        reads — `map_too_new`). No request is sent: its node limit
+        is the model's when a rebuild in this process already asked the server, else the SDK's own.
+
+        Run it in your own browser on the page (with `fetch_plan(map).viewport` and `.locale`) and pass what it
+        returns to `rebuild()`.
+        """
+        with self._call():
+            the_map = self._usable(self._find(map)[0], spares=False)
+            return self._rebuilds.rescan_spec(the_map, ask=False).script if the_map is not None else None
+
+    @_public
+    def rebuild_result(self, ticket: Any, *, wait: Optional[float] = None, captured: Any = None) -> Rebuild:
+        """Ask how a `pending` rebuild went. `ticket` is `result.ticket` (JSON), possibly kept from an earlier run.
+
+        In another process, pass `captured=` (what the capture script returned, or the rendered HTML) so the
+        candidate can be checked; without it the candidate is `ready` but unchecked and never adopted by itself. The
+        same when this process no longer keeps the screen (past `settings.RESCAN_SCREENS_MAX` rebuilds not finished).
+        """
+        if isinstance(ticket, Rebuild):
+            ticket = ticket.ticket
+        the_ticket = ticket if isinstance(ticket, Ticket) else Ticket.from_dict(ticket)
+        html = captured if isinstance(captured, (str, bytes)) else None
+        shot = captured if isinstance(captured, Mapping) else None
+        with self._call() as events:
+            line = self._maps.line_of_page(the_ticket.page_id) if the_ticket.page_id else None
+            mine = self._options_of_line(line)
+            with self._call(line or ({"page_id": the_ticket.page_id} if the_ticket.page_id else None)):
+                done = rebuilt(self._rebuilds.rescan_result(
+                    the_ticket, _pick(None if wait is None else _wait(wait), mine, "wait", self.wait), html=html,
+                    captured=shot, auto_replace=_internal(_pick(None, mine, "auto_replace", self.auto_replace))))
+        return dataclasses.replace(done, events=tuple(events))
+
+    @_public
+    def adopt(self, result: Rebuild) -> Rebuild:
+        """Make a `ready` candidate the page's current map and return it as `replaced`.
+
+        A candidate that changed on the server since its check is checked again, and is `rejected` if it fails.
+        """
+        outcome = getattr(result, "_outcome", None)
+        if outcome is None or result.status not in ("ready", "replaced"):
+            raise ValueError(f"nothing to adopt — the rebuild is {getattr(result, 'status', result)!r}")
+        with self._call() as events, self._call({"page_id": result.page_id} if result.page_id else None):
+            try:
+                done = rebuilt(self._rebuilds.adopt(outcome))
+            except RescanRefused as err:
+                done = Rebuild("skipped", reason=err.reason, previous_map_id=result.previous_map_id,
+                               ticket=result.ticket, key_changes=result.key_changes, map_id=result.map_id,
+                               page_id=result.page_id)
+        return dataclasses.replace(done, events=tuple(events))
+
+    @_public
+    def revert(self, map: Any) -> "MapLine":
+        """Undo the map the SDK rebuilt for this page; the previous extraction becomes current again.
+
+        Returns that page as a `MapLine` like `maps()` gives (with its `options`), plus the call's `events`. Raises
+        `RevertRefused` (`not_sdk_map` for a map made in the browser extension · `rescans_off` · `not_found` ·
+        `no_map` · `sdk_too_old`).
+        """
+        _server_side(map, "revert")
+        with self._call() as events:
+            the_map, why, _ = self._find(map)
+            if the_map is None:
+                raise RevertRefused(why, "no_map")
+            with self._call(the_map):
+                back = self._rebuilds.revert(the_map)
+        head = dict(back.head or {})
+        mine = self._options_of_line(head) or PageOptions(head.get("page_id") or head.get("page_key") or "?")
+        plain = _line_of(dict(head, map=dict(head.get("map") or {}, map_id=back.id)),
+                         _home(self._maps.kit().tree, head.get("group_id")))
+        if mine.url:
+            plain["url"] = mine.url
+        line = MapLine.of(plain, mine)
+        line["events"] = list(events)
+        return line
+
+    # ── shared by the parts ─────────────────────────────────────────────────────────────────────────────────────────
+    def _find(self, given: Any) -> Tuple[Optional[MapLike], str, List[str]]:
+        """The map of a page given as `map` — a line of `maps()`, a Page ID, an alias, a map id, an address or a map
+        file: (map, why there is none, Page IDs when several fit an address — then none is chosen)."""
+        if isinstance(given, str) and given.lower().startswith(("http://", "https://")):
+            return self._lookup(given, None)
+        if given is None:
+            raise TypeError("map is a line of maps(), a Page ID, an alias, a map id, an address or a map file (dict)")
+        return self._lookup("", given)
+
+    def _one(self, given: Any) -> Optional[MapLike]:
+        """`_find`, with several maps on an address's path a `ValueError`."""
+        found, _, candidates = self._find(given)
+        if found is None and len(candidates) > 1:
+            raise ValueError(f"several maps on this path ({', '.join(candidates)}) — give the page's Page ID or alias")
+        return found
+
+    def _address_of(self, the_map: Optional[MapLike], mine: Optional[PageOptions]) -> Optional[str]:
+        """Where to fetch the page: its `PageOptions.url`, else its saved address."""
+        if mine is not None and mine.url:
+            return mine.url
+        if isinstance(the_map, Map):
+            return the_map.page.url
+        if isinstance(the_map, Mapping):
+            return (the_map.get("page") or {}).get("url")
+        return None
+
+    def _lookup(self, url: str, given: Any) -> Tuple[Optional[MapLike], str, List[str]]:
+        """(map to read `url` with, why there is none, Page IDs when several fit — then none is chosen)."""
+        if given is None:
+            found, candidates, missing = self._maps.locate(url)
+            if found is None and len(candidates) > 1:
+                return None, f"several maps on this path — pass map= ({', '.join(candidates)})", candidates
+            if missing is not None:
+                return None, self._not_loaded(missing), []
+            return found, f"no map for {url}", []
+        if isinstance(given, Map):
+            return given, "", []
+        if isinstance(given, Mapping):
+            if "meta" in given or "extract" in given:
+                return given, "", []
+            # a maps() line names its page: use the page's current map, which a rebuild may have replaced
+            line = self._maps.line_of_page(given.get("page_id")) if given.get("page_id") else None
+            if line is not None:
+                return self._of_line(line)
+            if isinstance(given.get("map_id"), str):
+                given = given["map_id"]
+        if isinstance(given, str) and given:
+            if _is_page_id(given):
+                line = self._maps.line_of_page(given)
+                return self._of_line(line) if line else (None, f"no page {given}", [])
+            line = self._maps.by_id(given)
+            if line is not None:
+                return self._of_line(line)
+            lines = self._maps.lines_with_alias(given)
+            if len(lines) > 1:
+                raise ValueError(_several_aliased(given, lines))
+            if lines:
+                return self._of_line(lines[0])
+            return None, f"no map with id or alias {given}", []
+        raise TypeError("map= is a line of maps(), a Page ID, a map id, an alias, or a map file (dict)")
+
+    def _of_line(self, line: Mapping[str, Any]) -> Tuple[Optional[MapLike], str, List[str]]:
+        """The line's current map, or why there is none (its file is not loaded)."""
+        found = self._maps.map_of_line(line)
+        return (found, "", []) if found is not None else (None, self._not_loaded(line), [])
+
+    def _not_loaded(self, line: Mapping[str, Any]) -> str:
+        """The `map_not_loaded` event for a listed page whose map file `maps()` has not loaded; returns the reason.
+        `data.cause`: `download_failed` when `maps()` asked for it and did not get it, else `not_in_group`."""
+        map_id = (line.get("map") or {}).get("map_id")
+        if map_id in self._maps.kit().failed:
+            cause, why = "download_failed", "this page's map file could not be downloaded — call maps() again"
+        else:
+            cause, why = "not_in_group", "this page's map is not loaded — call maps() with this page's group"
+        self._emit(Event("map_not_loaded", map_id, (why,), data={"group_id": line.get("group_id"), "cause": cause},
+                         page_id=line.get("page_id"), alias=line.get("alias")))
+        return why
+
+    def _map_too_new(self, line: Mapping[str, Any], version: Optional[int]) -> None:
+        """The `map_too_new` event for a page whose map file is newer than this SDK reads."""
+        self._emit(Event("map_too_new", (line.get("map") or {}).get("map_id"), (too_new(version),),
+                         data={"version": version, "max": settings.MAP_VERSION_MAX}, page_id=line.get("page_id"),
+                         alias=line.get("alias")))
+
+    def _usable(self, the_map: Optional[MapLike], *, spares: bool = True) -> Optional[MapLike]:
+        """The map to work from: `the_map`, or — when it is newer than this SDK reads (`map_too_new`) — the newest
+        spare this SDK reads (`spares`); None when there is none."""
+        if not isinstance(the_map, Map) or newer_version(the_map.raw) is None:
+            return the_map
+        self._map_too_new(the_map.head or {}, newer_version(the_map.raw))
+        heads = the_map.spares if spares else []
+        found = (self._maps.spare_map(the_map, head["map_id"], head) for head in heads)
+        return next((m for m in found if m is not None and newer_version(m.raw) is None), None)
+
+    def _warn_unmatched(self, state: Mapping[str, Any]) -> None:
+        """Warn once per `PageOptions` matching no page; only a warning, so a renamed alias never stops a scraper."""
+        if not self.pages:
+            return
+        lines = [ln for ln in (state.get("pages") or {}).values() if ln.get("map")]
+        for mine in self.pages:
+            if id(mine) in self._unmatched or any(mine.page in (ln.get("page_id"), ln.get("alias")) for ln in lines):
+                continue
+            self._unmatched.add(id(mine))
+            self._warning(f"olssigo: PageOptions({mine.page!r}) matches no page — check the alias or Page ID")
+
+    def _options_of_map(self, the_map: Optional[MapLike]) -> Optional[PageOptions]:
+        """The `PageOptions` of a map's page; None for a plain map file."""
+        if not self.pages or not isinstance(the_map, Map):
+            return None
+        return self._options_of_line(the_map.head)
+
+    def _options_of_line(self, line: Optional[Mapping[str, Any]]) -> Optional[PageOptions]:
+        """The `PageOptions` given for this page by Page ID or alias; ambiguous matches are a `ValueError`."""
+        if not self.pages or not line:
+            return None
+        page_id, alias = line.get("page_id"), line.get("alias")
+        by_id = [p for p in self.pages if page_id and p.page == page_id]
+        by_alias = [p for p in self.pages if alias and p.page == alias]
+        if by_alias:
+            sharing = self._maps.lines_with_alias(alias)
+            if len({ln.get("page_id") for ln in sharing}) > 1:
+                raise ValueError(_several_aliased(cast(str, alias), sharing) + " — give its PageOptions a Page ID")
+        found = by_id + by_alias
+        if len(found) > 1:
+            raise ValueError(f"two PageOptions for the page {page_id} ({', '.join(repr(p.page) for p in found)})")
+        return found[0] if found else None
+
+    @contextlib.contextmanager
+    def _call(self, page: Any = _UNSET) -> Iterator[List[Event]]:
+        """Gather this call's events (the outermost call's list is yielded); tag them with `page` when given."""
+        before = (getattr(self._calls, "events", _UNSET), getattr(self._calls, "page", _UNSET))
+        if before[0] is _UNSET:
+            self._calls.events = []
+        if page is not _UNSET:
+            self._calls.page = _page_of(page)
+        try:
+            yield self._calls.events
+        finally:
+            for name, value in zip(("events", "page"), before, strict=True):
+                if value is _UNSET:
+                    if hasattr(self._calls, name):
+                        delattr(self._calls, name)
+                else:
+                    setattr(self._calls, name, value)
+
+    def _event(self, kind: str, map_id: Optional[str], reasons: Iterable[str] = (), *, unit: Optional[str] = None,
+               data: Optional[Mapping[str, Any]] = None) -> None:
+        self._emit(Event(kind, map_id, tuple(reasons), unit, dict(data or {})))
+
+    def _emit(self, event: Event) -> None:
+        """Tag the event with this call's page, gather it, and log it when its level is at or above `log_level`."""
+        page_id, alias = getattr(self._calls, "page", (None, None))
+        if event.page_id is None and page_id is not None:
+            event = dataclasses.replace(event, page_id=page_id, alias=event.alias or alias)
+        gathered = getattr(self._calls, "events", None)
+        if gathered is not None:
+            gathered.append(event)
+        level = settings.EVENT_LEVELS.get(event.kind, LogLevel.WARNING.value)
+        if self._logs(level):
+            who = event.alias or event.page_id or (f"map {event.map_id}" if event.map_id else "-")
+            where = f" [{event.unit}]" if event.unit else ""
+            _say(_LEVELS[level], f"olssigo: {event.kind} {who}{where}: {'; '.join(event.reasons) or '-'}")
+
+    def _logs(self, level: str) -> bool:
+        return self.log_level != LogLevel.OFF and _RANK[level] >= _RANK[self.log_level.value]
+
+    def _warning(self, line: str) -> None:
+        """Log a line about the SDK itself (not an event), filtered by `log_level`."""
+        if self._logs(LogLevel.WARNING.value):
+            _say(logging.WARNING, line)
+
+    def _info(self, line: str) -> None:
+        if self._logs(LogLevel.INFO.value):
+            _say(logging.INFO, line)
+
+    def _cached(self, map_id: Optional[str], reasons: List[str]) -> None:
+        self._event("cached_maps", map_id, reasons)
+
+def _raise(page: Page, result: Any, *, status: Optional[int], headers: Optional[Mapping[str, str]],
+           final_url: Optional[str]) -> None:
+    """Raise the exception for a verdict listed in `raise_on`, carrying the `Page`."""
+    from olssigo import reader
+    if page.verdict == "no_map":
+        raise NoMap(page.reasons[0], page)
+    try:
+        reader.raise_for(result, status=status, headers=headers, final_url=final_url)
+    except ReadError as err:
+        err.result = page
+        raise
+
+
+def _address(page: Any) -> Optional[str]:
+    """The address of a capture, a Playwright page (`url`) or a Selenium driver (`current_url`)."""
+    if isinstance(page, Mapping):
+        return page.get("url")
+    for name in ("url", "current_url"):
+        value = getattr(page, name, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+class MapList(list):
+    """What `maps()` returns: a list of `MapLine`, plus `events` from loading."""
+
+    events: List[Event]
+
+
+class MapLine(Document):
+    """A line of `maps()`: JSON like every SDK answer, plus `options`, the page's `PageOptions` (not in the JSON)."""
+
+    @classmethod
+    def of(cls, plain: Mapping[str, Any], options: PageOptions) -> "MapLine":
+        line = cls(_node(dict(plain)))
+        line.__dict__["_options"] = options
+        return line
+
+    @property
+    def options(self) -> PageOptions:
+        return self.__dict__["_options"]
+
+
+def _page_options(pages: Any) -> Tuple[PageOptions, ...]:
+    """Validate `pages=`: `PageOptions` only, one per page."""
+    if isinstance(pages, PageOptions):
+        pages = (pages,)
+    given = tuple(pages or ())
+    wrong = [p for p in given if not isinstance(p, PageOptions)]
+    if wrong:
+        raise TypeError(f"pages takes PageOptions(...) — not {type(wrong[0]).__name__}")
+    seen: Dict[str, int] = {}
+    for p in given:
+        seen[p.page] = seen.get(p.page, 0) + 1
+    twice = sorted(k for k, n in seen.items() if n > 1)
+    if twice:
+        raise ValueError(f"two PageOptions for the same page: {', '.join(map(repr, twice))}")
+    return given
+
+
+def _pick(given: Any, mine: Optional[PageOptions], name: str, default: Any) -> Any:
+    """The call's value, else the page's `PageOptions` value, else the client default (None means "not set")."""
+    if given is not None:
+        return given
+    if mine is not None and getattr(mine, name) is not None:
+        return getattr(mine, name)
+    return default
+
+
+def _is_page_id(text: str) -> bool:
+    """Match the whole Page ID shape, since an alias may start with `pg_` too."""
+    return bool(settings.PAGE_ID.fullmatch(text))
+
+
+def _page_id(the_map: Optional[MapLike]) -> Optional[str]:
+    return (the_map.head or {}).get("page_id") if isinstance(the_map, Map) else None
+
+
+def _several_aliased(alias: str, lines: Iterable[Mapping[str, Any]]) -> str:
+    ids = sorted({str(ln.get("page_id")) for ln in lines})
+    return f"the alias {alias!r} is on several pages ({', '.join(ids)})"
+
+
+def _line_of(line: Mapping[str, Any], group: Optional[str]) -> Dict[str, Any]:
+    head = line.get("map") or {}
+    return {"url": line.get("url"), "page_id": line.get("page_id"), "page_key": line.get("page_key"),
+            "map_id": head.get("map_id"),
+            "job_id": head.get("job_id"), "alias": line.get("alias"), "extracted_at": head.get("extracted_at"),
+            "group": group}
+
+
+def _used(result: Any, map_id: Optional[str], role: str) -> Any:
+    """Add `map_used` to a read result, leaving its own fields as they are."""
+    from olssigo.reader import Node
+    dict.__setitem__(result, "map_used", Node({"map_id": map_id, "role": role}))
+    return result

@@ -1,0 +1,669 @@
+"""A fake Olssigo API for the client tests — the key-only `/v1/sdk/*` routes on a local thread.
+
+It keeps pages, their maps, groups and page → group relations in memory and answers:
+- `GET /v1/sdk/sync` — every page with its `group_id` and current map head (no file), and the group tree on the first
+  answer and when it changed; then what changed since the cursor (a new current map, a group or alias change,
+  `map: null` for a page whose maps were deleted); every answer says `sync_after_seconds`; past `sync_per_minute`
+  syncs in a minute, 429 with a `Retry-After` to the end of it;
+- `POST /v1/sdk/maps/batch` — map files by job id (`maps` in the asked order · `missing` · `rest` past the byte limit),
+  one map file by job id, 401 for a wrong key;
+- rescans: submit (one open rescan per page, a daily limit, credits), the rescan state with the candidate map and its
+  `candidate_hash`, adopt (409 `candidate_changed` when the hash is not the candidate's), decline, and revert.
+
+Each page keeps up to `per_page` extractions; every line carries `spares` (the other live ones, newest first).
+Failures are injected per request (`fail`), or the whole server is stopped. Every `start()` points the SDK's cache
+folder at a new empty temporary folder, and the `olssigo` logger gets a `NullHandler` (`assertLogs` still sees lines).
+"""
+
+from __future__ import annotations
+
+import atexit
+import gzip
+import hashlib
+import logging
+import shutil
+import tempfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from unittest import mock
+import urllib.parse
+import uuid
+
+from olssigo import settings
+from olssigo.page_key import TOKEN_ALPHABET, TOKEN_CHARS, page_base
+
+_CACHES = tempfile.mkdtemp(prefix="olssigo-tests-")
+atexit.register(shutil.rmtree, _CACHES, True)
+logging.getLogger("olssigo").addHandler(logging.NullHandler())
+
+
+def handle_of(url: str) -> str:
+    """A page key derived from the address, so that the same address twice is the same page."""
+    digest = hashlib.sha256(url.encode("utf-8")).digest()
+    return page_base(url) + "#" + "".join(TOKEN_ALPHABET[b % len(TOKEN_ALPHABET)] for b in digest[:TOKEN_CHARS])
+
+KEY = "olg_test-key"
+DEFAULT_GROUP = "grp_default"
+
+
+class Request:
+    def __init__(self, path: str, query: Dict[str, str], headers: Dict[str, str], method: str = "GET",
+                 payload: Any = None) -> None:
+        self.path = path
+        self.query = query
+        self.headers = headers
+        self.method = method
+        self.payload = payload
+
+    def __repr__(self) -> str:
+        return f"Request({self.path!r}, {self.query!r})"
+
+
+class _Server(ThreadingHTTPServer):
+    #: The listen backlog. The default (5) overflows when eight threads connect at once, and macOS resets
+    #: the extra connections.
+    request_queue_size = 128
+
+
+class FakeServer:
+    """Start with `start()`, stop with `stop()`; `url` is the base URL to give the client."""
+
+    def __init__(self, *, page_size: int = 100, gzip_bodies: bool = False, per_page: int = 3) -> None:
+        self.key = KEY
+        self.page_size = page_size
+        self.gzip_bodies = gzip_bodies
+        self.lock = threading.Lock()
+        self.requests: List[Request] = []
+        self.pages: Dict[str, Dict[str, Any]] = {}       # page key → line (page_id · page_key · url · alias · map)
+        self.bodies: Dict[str, Dict[str, Any]] = {}      # job id → current map file
+        self.seq = 0
+        self.changes: Dict[str, int] = {}                # page key → seq of its last current-map change
+        self.groups: List[Dict[str, Any]] = [{"id": DEFAULT_GROUP, "name": "Default", "parent_id": None,
+                                              "is_default": True}]
+        self.rev = 1
+        self.members: Dict[str, str] = {}                # page key → group id (no row = default group)
+        self.member_changes: Dict[str, int] = {}
+        self.extracted_at_of: Dict[str, str] = {}
+        self.epoch = 1                                   # bump to make every cursor given so far invalid (400)
+        #: sync — `sync_after_seconds` on every answer (None: the field is left out)
+        self.sync_after: Optional[int] = 300
+        #: sync — requests the key may send in one minute of `minute_clock` (None: no limit); more is 429 with a
+        #: `Retry-After` to the end of that minute, and the refused ones count too, as on the real server
+        self.sync_per_minute: Optional[int] = None
+        self.minute_clock: Callable[[], float] = time.time
+        self._sync_minute: Tuple[int, int] = (-1, 0)     # (minute, syncs in it)
+        #: batch — job ids one request may name (more is 422) and the bytes of map files one answer carries (None: no
+        #: limit; a file alone over it still comes)
+        self.batch_maps_max = 100
+        self.batch_bytes_max: Optional[int] = None
+        #: job ids whose file came in a batch answer, in order
+        self.batched: List[str] = []
+        self.per_page = per_page
+        self.live: Dict[str, List[Tuple[str, str]]] = {}  # page key → [(extracted_at, job id)] of live extractions
+        self.models = [{"id": "test-model", "name": "Test model", "version": "1", "node_limit": 5000, "credit_cost": 2,
+                        "fail_cost": 0, "default": True}]
+        self.rescans: Dict[str, Dict[str, Any]] = {}     # rescan id → {id, status, page_key, map_id, job_id, body, …}
+        self.rescan_bodies: List[Dict[str, Any]] = []    # every POST /v1/sdk/rescans body, as received
+        #: Builds the candidate map from (the request body, the page's current map file) on the first GET of a rescan
+        #: — None leaves it queued until the test calls `finish_rescan`.
+        self.rescan_builder: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Optional[Dict[str, Any]]]] = None
+        self.rescan_limit = 2                            # rebuilds a page may have — then 429 rescan_limit
+        self.rescan_dedupe = True                        # same page while one is open or just finished → same id
+        #: The account's switch "Allow the SDK to rebuild maps" (the API key page). The real default is off; the tests
+        #: here are about rebuilding, so it starts on — False answers every write door 403 `rescans_off`.
+        self.rescans_on = True
+        self.credits: Optional[int] = None               # None = never runs out; each accepted rescan costs one
+        self.credits_spent = 0
+        #: Candidates that replace a rescan's candidate right before the next adopts that carry a hash — one per adopt.
+        self.candidate_changes: List[Dict[str, Any]] = []
+        #: Every `candidate_hash` a rescan state answered with, in order.
+        self.served_hashes: List[str] = []
+        #: True — every submit is refused 429 `same_page` (this screen was already rebuilt and not adopted).
+        self.same_page = False
+        #: Injected answers: (predicate on the request path, status, headers, error code) — used once each, in order.
+        self.failures: List[Tuple[Callable[[str], bool], int, Dict[str, str], Optional[str]]] = []
+        self._httpd: Optional[_Server] = None
+        self._thread: Optional[threading.Thread] = None
+        self._url: Optional[str] = None
+
+    # ── life ──
+    def start(self) -> "FakeServer":
+        server = self
+        settings.CACHE_DIR = tempfile.mkdtemp(dir=_CACHES)
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:  # noqa: N802
+                parts = urllib.parse.urlsplit(self.path)
+                query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+                status, headers, body = server.answer(parts.path, query, {k: v for k, v in self.headers.items()})
+                raw = json.dumps(body).encode("utf-8") if body is not None else b""
+                if server.gzip_bodies and raw and "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                    raw = gzip.compress(raw)
+                    headers = dict(headers, **{"Content-Encoding": "gzip"})
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                parts = urllib.parse.urlsplit(self.path)
+                length = int(self.headers.get("Content-Length") or 0)
+                raw_in = self.rfile.read(length) if length else b""
+                if (self.headers.get("Content-Encoding") or "").lower() == "gzip" and raw_in:
+                    raw_in = gzip.decompress(raw_in)
+                try:
+                    payload = json.loads(raw_in.decode("utf-8")) if raw_in else None
+                except ValueError:
+                    payload = "<not json>"
+                status, headers, body = server.answer(parts.path, {}, {k: v for k, v in self.headers.items()},
+                                                      method="POST", payload=payload)
+                raw = json.dumps(body).encode("utf-8") if body is not None else b""
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args: Any) -> None:
+                pass
+
+        self._httpd = _Server(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.02},
+                                        daemon=True)
+        self._thread.start()
+        self._url = f"http://127.0.0.1:{self._httpd.server_address[1]}"
+        return self
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None
+
+    @property
+    def url(self) -> str:
+        """The base URL — still the same after `stop()` (then nothing answers there)."""
+        assert self._url is not None
+        return self._url
+
+    # ── drawer ──
+    def put(self, url: str, *, extracted_at: str = "2026-11-01T00:00:00Z", group: Optional[str] = None,
+            alias: Optional[str] = None, page_key: Optional[str] = None,
+            body: Optional[Dict[str, Any]] = None, cause: str = "extract") -> Dict[str, Any]:
+        """A new extraction becomes the page's current map (if it is the newest). Returns the map file. `body` gives a
+        real map file to serve (its id, job and page are replaced). The page keeps `per_page` extractions — the oldest
+        is dropped."""
+        key = page_key or handle_of(url)
+        job = uuid.uuid4().hex
+        if body is not None:
+            body = json.loads(json.dumps(body))
+            body["meta"].update({"id": uuid.uuid4().hex, "saved_at": extracted_at,
+                                 "cause": {"kind": cause, "job_id": job}})
+            body["page"].update({"key": key, "url": url, "domain": key.split("/")[0]})
+        else:
+            body = {"meta": {"format": "olssigo-map", "version": 1, "id": uuid.uuid4().hex, "parent": None,
+                             "saved_at": extracted_at, "cause": {"kind": "extract", "job_id": job}},
+                    "page": {"key": key, "url": url, "domain": key.split("/")[0], "units": {}},
+                    "extract": {"lists": [], "records": []}}
+        with self.lock:
+            self._add_extraction(key, url, alias, job, body, extracted_at)
+            if group is not None:
+                self._member(key, group)
+        return body
+
+    def _add_extraction(self, key: str, url: str, alias: Optional[str], job: str, body: Dict[str, Any],
+                        extracted_at: str) -> None:
+        line = self.pages.get(key) or {"page_id": "pg_" + uuid.uuid4().hex, "page_key": key, "url": url, "alias": alias}
+        if line.get("map") is None:
+            self.live[key] = []
+        self.pages[key] = line
+        self.bodies[job] = body
+        self.extracted_at_of[job] = extracted_at
+        live = sorted(self.live.setdefault(key, []) + [(extracted_at, job)])
+        while len(live) > self.per_page:
+            _, old = live.pop(0)
+            self.bodies.pop(old, None)
+        self.live[key] = live
+        self._set_current(key)
+
+    def _set_current(self, key: str) -> None:
+        """The newest live extraction is the current map; a change of it is a delta."""
+        line = self.pages[key]
+        live = self.live.get(key) or []
+        before = (line.get("map") or {}).get("map_id")
+        if not live:
+            line["map"] = None
+        else:
+            at, job = live[-1]
+            line["map"] = self._head(line, job, self.bodies[job], at)
+        if (line.get("map") or {}).get("map_id") != before or not live:
+            self._changed(key)
+
+    def page_key(self, page: str) -> str:
+        """A page's key — given as the key, or as the address it was put at without its scheme (`a.example/x` for the
+        page put at `https://a.example/x`)."""
+        return page if page in self.pages or "#" in page else handle_of("https://" + page)
+
+    def spares_of(self, key: str) -> List[Dict[str, Any]]:
+        live = self.live.get(key) or []
+        return [{"job_id": job, "map_id": self.bodies[job]["meta"]["id"], "extracted_at": at}
+                for at, job in reversed(live[:-1]) if job in self.bodies]
+
+    def drop_file(self, job: str) -> None:
+        """The file of an extraction disappears without the list knowing (a spare deleted since the list was read)."""
+        with self.lock:
+            self.bodies.pop(job, None)
+
+    def edit(self, key: str) -> Dict[str, Any]:
+        """An edit of the current map — same job, a new file id."""
+        key = self.page_key(key)
+        with self.lock:
+            line = self.pages[key]
+            job = line["map"]["job_id"]
+            body = json.loads(json.dumps(self.bodies[job]))
+            body["meta"]["parent"], body["meta"]["id"] = body["meta"]["id"], uuid.uuid4().hex
+            self.bodies[job] = body
+            line["map"] = dict(line["map"], map_id=body["meta"]["id"], rev=line["map"]["rev"] + 1)
+            self._changed(key)
+        return body
+
+    def edit_silently(self, key: str) -> Dict[str, Any]:
+        """The file changes but the list does not know yet (an edit landing between a list and its downloads)."""
+        key = self.page_key(key)
+        with self.lock:
+            job = self.pages[key]["map"]["job_id"]
+            body = json.loads(json.dumps(self.bodies[job]))
+            body["meta"]["id"] = uuid.uuid4().hex
+            self.bodies[job] = body
+        return body
+
+    def delete(self, key: str) -> None:
+        key = self.page_key(key)
+        with self.lock:
+            line = self.pages[key]
+            for _, job in self.live.get(key) or []:
+                self.bodies.pop(job, None)
+            self.live[key] = []
+            line["map"] = None
+            self._changed(key)
+
+    # ── rescans (tests drive them) ──
+    def finish_rescan(self, rescan_id: str, candidate: Optional[Dict[str, Any]] = None, *,
+                      failed: bool = False) -> None:
+        """The model finished: the candidate map (assembled on the server), or a failure."""
+        with self.lock:
+            r = self.rescans[rescan_id]
+            if failed:
+                r.update(status="failed", map=None)
+            else:
+                body = json.loads(json.dumps(candidate))
+                body["meta"].update({"id": uuid.uuid4().hex, "cause": {"kind": "sdk_rescan", "job_id": r["job_id"]}})
+                r.update(status="done", map=body)
+            r["finished_seq"] = self.seq
+
+    def adopted(self) -> List[str]:
+        return [r.path for r in self.requests if r.path.endswith("/adopt")]
+
+    def adopt_payloads(self) -> List[Any]:
+        """The body of every adopt request, in order (also the refused ones)."""
+        with self.lock:
+            return [r.payload for r in self.requests if r.method == "POST" and r.path.endswith("/adopt")]
+
+    def adoptions(self) -> List[str]:
+        """Rescan ids whose candidate became a map."""
+        with self.lock:
+            return [rid for rid, r in self.rescans.items() if r.get("adopted")]
+
+    def declined(self) -> List[str]:
+        return [r.path for r in self.requests if r.method == "POST" and r.path.endswith("/decline")]
+
+    @staticmethod
+    def hash_of(candidate: Dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(candidate, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    def rename(self, key: str, alias: Optional[str]) -> None:
+        """The page's alias changes (a relation change — no new map file)."""
+        key = self.page_key(key)
+        with self.lock:
+            self.pages[key]["alias"] = alias
+            self._member(key, self.members.get(key, DEFAULT_GROUP))
+
+    def move(self, key: str, group: str) -> None:
+        key = self.page_key(key)
+        with self.lock:
+            self._member(key, group)
+
+    def add_group(self, group_id: str, name: str, parent_id: Optional[str] = None) -> None:
+        with self.lock:
+            self.groups.append({"id": group_id, "name": name, "parent_id": parent_id, "is_default": False})
+            self.rev += 1
+
+    def reparent(self, group_id: str, parent_id: Optional[str]) -> None:
+        with self.lock:
+            for g in self.groups:
+                if g["id"] == group_id:
+                    g["parent_id"] = parent_id
+            self.rev += 1
+
+    def fail(self, status: int, *, path: str = "/v1/sdk/", times: int = 1, headers: Optional[Dict[str, str]] = None,
+             exact: bool = False, code: Optional[str] = "injected") -> None:
+        """The next `times` requests whose path starts with (or, `exact`, equals) `path` get this status, with the error
+        `code` (None: an answer without one, as a gateway gives)."""
+        test = (lambda p: p == path) if exact else (lambda p: p.startswith(path))
+        with self.lock:
+            self.failures.extend([(test, status, dict(headers or {}), code)] * times)
+
+    def _head(self, line: Dict[str, Any], job: str, body: Dict[str, Any], extracted_at: str) -> Dict[str, Any]:
+        return {"job_id": job, "page_id": line["page_id"], "page_key": line["page_key"], "url": line["url"],
+                "map_id": body["meta"]["id"], "rev": 1, "extracted_at": extracted_at,
+                "updated_at": extracted_at, "deleted_at": None, "list_count": 1}
+
+    def _changed(self, key: str) -> None:
+        self.seq += 1
+        self.changes[key] = self.seq
+
+    def _member(self, key: str, group: str) -> None:
+        self.seq += 1
+        self.members[key] = group
+        self.member_changes[key] = self.seq
+
+    # ── requests seen ──
+    def seen(self, prefix: str = "/v1/sdk/") -> List[Request]:
+        with self.lock:
+            return [r for r in self.requests if r.path.startswith(prefix)]
+
+    def bodies_fetched(self) -> List[str]:
+        """Job ids of the one-map-file requests (`GET /v1/sdk/maps/{job_id}`), in order."""
+        return [r.path.rsplit("/", 1)[1] for r in self.seen("/v1/sdk/maps/") if r.method == "GET"]
+
+    def batches(self) -> List[List[str]]:
+        """The job ids of every batch request, in order."""
+        return [list((r.payload or {}).get("job_ids") or []) for r in self.seen("/v1/sdk/maps/batch")
+                if r.method == "POST"]
+
+    def syncs(self) -> int:
+        return len(self.seen("/v1/sdk/sync"))
+
+    def clear(self) -> None:
+        with self.lock:
+            self.requests.clear()
+
+    # ── answers ──
+    def answer(self, path: str, query: Dict[str, str], headers: Dict[str, str], *, method: str = "GET",
+               payload: Any = None) -> Tuple[int, Dict[str, str], Any]:
+        with self.lock:
+            self.requests.append(Request(path, query, headers, method, payload))
+            for index, (test, status, extra, code) in enumerate(self.failures):
+                if test(path):
+                    del self.failures[index]
+                    return status, extra, ({"code": code} if code is not None else {"message": "Not Found"})
+            if headers.get("Authorization") != f"Bearer {self.key}":
+                return 401, {}, {"code": "key_rejected", "message": "Key rejected."}
+            if method == "POST":
+                return self._post(path, payload)
+            if path == "/v1/sdk/sync":
+                wait = self._sync_wait()
+                if wait is not None:
+                    return 429, {"Retry-After": str(wait)}, {"code": "rate_limited", "message": "Too many syncs."}
+                return self._sync(query.get("since"))
+            if path == "/v1/sdk/models":
+                return 200, {}, {"models": self.models}
+            if path.startswith("/v1/sdk/rescans/"):
+                return self._rescan_state(path.rsplit("/", 1)[1])
+            if path.startswith("/v1/sdk/maps/"):
+                body = self.bodies.get(path.rsplit("/", 1)[1])
+                return (200, {}, body) if body is not None else (404, {}, {"code": "not_found"})
+            return 404, {}, {"code": "route_not_found"}                 # a path the server does not have
+
+    def _with_spares(self, line: Dict[str, Any]) -> Dict[str, Any]:
+        out = dict(line)
+        out["spares"] = self.spares_of(line["page_key"]) if line.get("map") else []
+        return out
+
+    # ── write routes ──
+    def _post(self, path: str, payload: Any) -> Tuple[int, Dict[str, str], Any]:
+        if path == "/v1/sdk/maps/batch":
+            return self._batch(payload)
+        if not self.rescans_on:
+            if path == "/v1/sdk/rescans":
+                self.rescan_bodies.append(payload)
+            return 403, {}, {"code": "rescans_off", "message": "Rebuilding maps with the SDK is off for this account."}
+        if path == "/v1/sdk/rescans":
+            return self._rescan(payload)
+        if path.startswith("/v1/sdk/rescans/") and path.endswith("/adopt"):
+            return self._adopt(path.split("/")[-2], payload)
+        if path.startswith("/v1/sdk/rescans/") and path.endswith("/decline"):
+            return self._decline(path.split("/")[-2])
+        if path.startswith("/v1/sdk/maps/") and path.endswith("/revert"):
+            return self._revert(path.split("/")[-2])
+        return 404, {}, {"code": "route_not_found"}
+
+    def _page_of_map(self, map_id: Any) -> Optional[str]:
+        for key, live in self.live.items():
+            if any(self.bodies.get(job, {}).get("meta", {}).get("id") == map_id for _, job in live):
+                return key
+        return None
+
+    def _rescan(self, payload: Any) -> Tuple[int, Dict[str, str], Any]:
+        self.rescan_bodies.append(payload)
+        if not isinstance(payload, dict) or not isinstance(payload.get("nodes"), list):
+            return 400, {}, {"code": "bad_request"}
+        if not isinstance(payload.get("material"), dict):
+            return 422, {}, {"code": "validation_failed", "message": "A rebuild carries its material."}
+        key = self._page_of_map(payload.get("map_id"))
+        if key is None:
+            return 404, {}, {"code": "not_found"}
+        limit = next((m["node_limit"] for m in self.models if m.get("default")), None)
+        if limit is not None and len(payload["nodes"]) > limit:
+            return 422, {}, {"code": "node_limit_exceeded", "message": "This page has more elements than the model "
+                                                                       "accepts."}
+        if self.same_page:
+            return 429, {"Retry-After": "60"}, {"code": "same_page",
+                                                   "message": ("This screen was rebuilt and not adopted — "
+                                                              "not again yet.")}
+        if self.rescan_dedupe:
+            for r in self.rescans.values():
+                if r["page_key"] == key and (r["status"] in ("queued", "running") or r.get("finished_seq") == self.seq):
+                    return 202, {}, {"id": r["id"], "status": r["status"], "deduped": True}
+        today = [r for r in self.rescans.values() if r["page_key"] == key]
+        if len(today) >= self.rescan_limit:
+            return 429, {}, {"code": "rescan_limit", "message": "Daily rescan limit for this page."}
+        if self.credits is not None and self.credits <= 0:
+            return 402, {}, {"code": "no_credits", "message": "Not enough credits."}
+        if self.credits is not None:
+            self.credits -= 1
+        self.credits_spent += 1
+        rid = "rsc_" + uuid.uuid4().hex[:16]
+        self.rescans[rid] = {"id": rid, "status": "queued", "page_key": key, "map_id": payload["map_id"],
+                             "job_id": uuid.uuid4().hex, "body": payload, "map": None}
+        return 202, {}, {"id": rid, "status": "queued", "deduped": False}
+
+    def _rescan_state(self, rid: str) -> Tuple[int, Dict[str, str], Any]:
+        r = self.rescans.get(rid)
+        if r is None:
+            return 404, {}, {"code": "not_found"}
+        if r["status"] == "queued" and self.rescan_builder is not None:
+            line = self.pages[r["page_key"]]
+            current = self.bodies[line["map"]["job_id"]] if line.get("map") else None
+            built = self.rescan_builder(r["body"], current)
+            if built is None:
+                r.update(status="failed", map=None)
+            else:
+                body = json.loads(json.dumps(built))
+                body["meta"].update({"id": uuid.uuid4().hex, "cause": {"kind": "sdk_rescan", "job_id": r["job_id"]}})
+                r.update(status="done", map=body)
+        answer = {"id": rid, "status": r["status"], "page_key": r["page_key"], "previous_map_id": r["map_id"],
+                  "map": r["map"]}
+        if r["map"] is not None:
+            answer["candidate_hash"] = self.hash_of(r["map"])
+            self.served_hashes.append(answer["candidate_hash"])
+        return 200, {}, answer
+
+    def _swap_candidate(self, r: Dict[str, Any], candidate: Dict[str, Any]) -> None:
+        body = json.loads(json.dumps(candidate))
+        body["meta"].update({"id": uuid.uuid4().hex, "cause": {"kind": "sdk_rescan", "job_id": r["job_id"]}})
+        r["map"] = body
+
+    def _adopt(self, rid: str, payload: Any = None) -> Tuple[int, Dict[str, str], Any]:
+        r = self.rescans.get(rid)
+        if r is None or r["status"] != "done" or r.get("adopted"):
+            return (404, {}, {"code": "not_found"}) if r is None or r["status"] != "done" else \
+                (200, {}, self._with_spares(self.pages[r["page_key"]]))
+        payload = payload if isinstance(payload, dict) else {}
+        wanted = payload.get("candidate_hash")
+        if wanted is not None and self.candidate_changes:
+            self._swap_candidate(r, self.candidate_changes.pop(0))       # edited between the check and this adopt
+        if wanted is not None and wanted != self.hash_of(r["map"]):
+            return 409, {}, {"code": "candidate_changed", "message": "The candidate is not the one you checked."}
+        if "measurements" in payload:
+            return 422, {}, {"code": "validation_failed", "message": "The server measures the candidate."}
+        body = json.loads(json.dumps(r["map"]))                          # the candidate as the server measured it
+        body["meta"].setdefault("measured", "none")
+        line = self.pages[r["page_key"]]
+        at = self._later(r["page_key"])
+        self._add_extraction(r["page_key"], line["url"], line.get("alias"), r["job_id"], body, at)
+        r["adopted"] = True
+        return 200, {}, self._with_spares(self.pages[r["page_key"]])
+
+    def _decline(self, rid: str) -> Tuple[int, Dict[str, str], Any]:
+        r = self.rescans.get(rid)
+        if r is None:
+            return 404, {}, {"code": "not_found"}
+        r["declined"] = True
+        return 200, {}, {"id": rid, "declined": True}
+
+    def _later(self, key: str) -> str:
+        """An extraction time one second after the page's newest — an adopted map is the newest extraction."""
+        import datetime
+        newest = max([a for a, _ in self.live.get(key) or []] or ["2026-12-01T00:00:00Z"])
+        when = datetime.datetime.strptime(newest, "%Y-%m-%dT%H:%M:%SZ") + datetime.timedelta(seconds=1)
+        return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _revert(self, job: str) -> Tuple[int, Dict[str, str], Any]:
+        body = self.bodies.get(job)
+        key = next((k for k, live in self.live.items() if any(j == job for _, j in live)), None)
+        if body is None or key is None:
+            return 404, {}, {"code": "not_found"}
+        if (body["meta"].get("cause") or {}).get("kind") != "sdk_rescan":
+            return 403, {}, {"code": "not_sdk_map", "message": "Only maps the SDK rebuilt can be reverted."}
+        self.live[key] = [(a, j) for a, j in self.live[key] if j != job]
+        self.bodies.pop(job, None)
+        self._set_current(key)
+        return 200, {}, self._with_spares(self.pages[key])
+
+    def _batch(self, payload: Any) -> Tuple[int, Dict[str, str], Any]:
+        """`POST /v1/sdk/maps/batch` — each job's file in the asked order (repeats once), unknown jobs in `missing`,
+        and past `batch_bytes_max` the rest in `rest` (a file alone over it still comes)."""
+        jobs = payload.get("job_ids") if isinstance(payload, dict) else None
+        if not isinstance(jobs, list) or not jobs or not all(isinstance(j, str) for j in jobs):
+            return 422, {}, {"code": "validation_failed"}
+        wanted = list(dict.fromkeys(jobs))
+        if len(wanted) > self.batch_maps_max:
+            return 422, {}, {"code": "validation_failed"}
+        maps: List[Dict[str, Any]] = []
+        missing: List[str] = []
+        rest: List[str] = []
+        carried = 0
+        for index, job in enumerate(wanted):
+            body = self.bodies.get(job)
+            if body is None:
+                missing.append(job)
+                continue
+            size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            if maps and self.batch_bytes_max is not None and carried + size > self.batch_bytes_max:
+                rest = wanted[index:]
+                break
+            maps.append(json.loads(json.dumps(body)))
+            carried += size
+            self.batched.append(job)
+        return 200, {}, {"maps": maps, "missing": missing, "rest": rest}
+
+    def _home(self, key: str) -> str:
+        group = self.members.get(key)
+        return group if group in {g["id"] for g in self.groups} else DEFAULT_GROUP
+
+    def _sync_wait(self) -> Optional[int]:
+        """Seconds to the end of this minute when the key is past `sync_per_minute` syncs in it — else None."""
+        if self.sync_per_minute is None:
+            return None
+        now = self.minute_clock()
+        minute, count = self._sync_minute
+        count = count + 1 if int(now // 60) == minute else 1
+        self._sync_minute = (int(now // 60), count)
+        return math.ceil(60 - now % 60) if count > self.sync_per_minute else None
+
+    def _sync(self, since: Optional[str]) -> Tuple[int, Dict[str, str], Any]:
+        """`GET /v1/sdk/sync` — the pages with their group and current map head; then what changed (a new current
+        map · only the group or alias · deleted: `map: null`). The group tree on the first answer and when its revision
+        changed. Cut at `page_size` lines; `sync_after_seconds` on every answer."""
+        tree = {"revision": self.rev, "groups": [dict(g) for g in self.groups]}
+        if not since:
+            started, offset, rev, first = self.seq, 0, self.rev, True
+        else:
+            pieces = since.split("-")
+            if len(pieces) != 5 or pieces[0] not in ("page", "after") or pieces[1] != str(self.epoch):
+                return 400, {}, {"code": "bad_request"}
+            first = pieces[0] == "page"
+            started, offset, rev = int(pieces[2]), int(pieces[3]), int(pieces[4])
+        if first:
+            keys = sorted((k for k, ln in self.pages.items() if ln["map"] is not None),
+                          key=lambda k: (self.pages[k]["map"]["extracted_at"], k), reverse=True)[offset:]
+        else:
+            moved = {k: seq for k, seq in self.member_changes.items() if seq > started}
+            mapped = {k: seq for k, seq in self.changes.items() if seq > started}
+            keys = sorted(set(moved) | set(mapped), key=lambda k: max(moved.get(k, 0), mapped.get(k, 0)))
+        lines = [dict(self._with_spares(self.pages[key]), group_id=self._home(key)) for key in keys[:self.page_size]]
+        answer: Dict[str, Any] = {"pages": lines}
+        if self.sync_after is not None:
+            answer["sync_after_seconds"] = self.sync_after
+        if first and offset == 0 or not first and rev != self.rev:
+            answer["groups"] = tree
+        done = len(lines) == len(keys)
+        if first:
+            position = offset + len(lines)
+            answer["next_cursor"] = None if done else f"page-{self.epoch}-{started}-{position}-{rev}"
+            answer["resume_cursor"] = f"after-{self.epoch}-{started}-0-{rev}" if done else None
+        else:
+            last = max(max(self.member_changes.get(k, 0), self.changes.get(k, 0)) for k in keys[:len(lines)]) \
+                if lines else started
+            answer["next_cursor"] = None if done else f"after-{self.epoch}-{last}-0-{self.rev}"
+            answer["resume_cursor"] = f"after-{self.epoch}-{last}-0-{self.rev}" if done else None
+        return 200, {}, answer
+
+
+#: Where the SDK waits (`sleep`) and reads the clock (`time` · `monotonic`).
+WAITS = ("olssigo.wire.sleep", "olssigo.rebuilding.sleep")
+CLOCKS = {"time": ("olssigo.maps.time", "olssigo.wire.time"),
+          "monotonic": ("olssigo.wire.monotonic", "olssigo.rebuilding.monotonic")}
+
+
+def no_sleep(case: Any) -> mock.MagicMock:
+    """One mock for every place the SDK waits — the test sees the waits asked for (`call_args_list`)."""
+    fake = mock.MagicMock()
+    for target in WAITS:
+        patcher = mock.patch(target, fake)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+    return fake
+
+
+def later(case: Any, seconds: float) -> None:
+    """The SDK's clocks run `seconds` ahead from now on, for the rest of the test."""
+    import time as real
+    for name, targets in CLOCKS.items():
+        now = getattr(real, name)() + seconds
+        for target in targets:
+            patcher = mock.patch(target, return_value=now)
+            patcher.start()
+            case.addCleanup(patcher.stop)

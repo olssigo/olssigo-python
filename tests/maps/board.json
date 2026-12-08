@@ -1,0 +1,240 @@
+{
+  "meta": {
+    "format": "olssigo-map",
+    "version": 4,
+    "id": "map_11111111111111111111111111111111",
+    "parent": null,
+    "saved_at": "2026-10-12T09:00:00.000Z",
+    "cause": {
+      "kind": "extract",
+      "job_id": "job_7f3a"
+    },
+    "issued_at": "2026-09-30T00:00:00Z",
+    "made_by": {
+      "model": "hana",
+      "version": "1",
+      "build": "dev-w0123456789ab"
+    },
+    "sampling": {
+      "total": 3,
+      "inferred": 3,
+      "transferred": 0,
+      "skipped": 0,
+      "truncated": false
+    },
+    "options": {
+      "page_checks": true,
+      "cookie_recheck": false,
+      "save_query": true
+    },
+    "rules": {
+      "small_images": "none",
+      "constant_fields": false,
+      "action_fields": false,
+      "hidden_fields": false
+    },
+    "measured": "full",
+    "made": {
+      "collected_at": "2026-10-12T09:00:00.000Z",
+      "settled": true,
+      "truncated": false,
+      "node_count": 812
+    },
+    "baseline": {
+      "units": {
+        "set_0": {
+          "list_count": 1,
+          "record_count": 3,
+          "structure_hash": "d4d267ba2f8e",
+          "fields": {
+            "text": {
+              "match_rate": 1,
+              "value_rate": 1,
+              "same_in_all": false,
+              "shape": {
+                "digits": "most",
+                "length": "short"
+              },
+              "label_hash": "c0ffee000000"
+            },
+            "text_2": {
+              "match_rate": 1,
+              "value_rate": 1,
+              "same_in_all": false,
+              "shape": {
+                "digits": "most",
+                "length": "short"
+              }
+            }
+          },
+          "paginations": {
+            "0": {
+              "last_linked_page": 3
+            }
+          },
+          "headers": {
+            "0": {
+              "text_hash": "a91f3c000000"
+            }
+          }
+        }
+      }
+    }
+  },
+  "page": {
+    "key": "board.example/list#boardaaaaaaa",
+    "url": "https://board.example/list",
+    "domain": "board.example",
+    "checked_at": "2026-10-12T09:00:00.000Z",
+    "permission": {
+      "robots": {
+        "state": "allowed",
+        "disallowed": false,
+        "rule": null,
+        "crawl_delay": null,
+        "checked_at": "2026-10-12T09:00:00.000Z"
+      },
+      "meta_robots": {
+        "noindex": false,
+        "nofollow": false
+      },
+      "x_robots_tag": {
+        "noindex": false,
+        "nofollow": false
+      }
+    },
+    "fetch": {
+      "js_rendered": false,
+      "method": "raw_html_compare",
+      "status": 200,
+      "final_url": null,
+      "redirected": false,
+      "charset": "UTF-8"
+    },
+    "identity": {
+      "session": {
+        "required": false,
+        "method": "credentials_omit_fetch"
+      },
+      "viewport": {
+        "width": 1440,
+        "height": 900
+      },
+      "locale": [
+        "ko-KR",
+        "ko",
+        "en-US"
+      ]
+    },
+    "network": {
+      "antibot": {
+        "detected": false,
+        "vendors": []
+      },
+      "proxy": {
+        "required": null,
+        "country": null,
+        "source": null
+      },
+      "rate": {
+        "delay_ms": null,
+        "source": null
+      }
+    },
+    "units": {
+      "set_0": {
+        "js_rendered": false,
+        "session_required": false,
+        "in_raw_html": true
+      }
+    }
+  },
+  "extract": {
+    "lists": [
+      {
+        "list_id": "list_0",
+        "key": "job_7f3a.list_0",
+        "list_selector": "section",
+        "instance_key": null,
+        "name_header": 0,
+        "block": true,
+        "headers": [
+          {
+            "selector": "h2",
+            "relative": true,
+            "soft": false,
+            "hidden_parts": [
+              "span.blind"
+            ]
+          }
+        ],
+        "paginations": [
+          {
+            "selector": "div.pager",
+            "relative": true,
+            "soft": false,
+            "kind": "numbered",
+            "links_selector": "div.pager a[href]",
+            "url_pattern": {
+              "template": "https://board.example/list?p={v}",
+              "first": 1,
+              "step": 1
+            },
+            "hidden_parts": [
+              "span.blind"
+            ]
+          }
+        ],
+        "sets": [
+          {
+            "set_id": "set_0",
+            "key": "job_7f3a.set_0",
+            "record_selector": "li",
+            "fields": [
+              {
+                "key": "text",
+                "selector": ":self",
+                "type": "TEXT",
+                "attr": "text",
+                "is_hidden": false,
+                "subtype": "text",
+                "role": "value",
+                "votes": {
+                  "for": 3,
+                  "n": 3
+                },
+                "margin": 0.96,
+                "inferred": true
+              },
+              {
+                "key": "text_2",
+                "selector": "span",
+                "type": "TEXT",
+                "attr": "text",
+                "is_hidden": false,
+                "hidden_parts": [
+                  "em.tip",
+                  "i"
+                ],
+                "subtype": "text",
+                "role": "value",
+                "votes": {
+                  "for": 3,
+                  "n": 3
+                },
+                "margin": 0.97,
+                "inferred": true
+              }
+            ],
+            "headings": [],
+            "actions": [],
+            "name": null,
+            "renamed": false,
+            "off": false
+          }
+        ]
+      }
+    ],
+    "records": []
+  }
+}

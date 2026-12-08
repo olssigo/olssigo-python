@@ -1,0 +1,209 @@
+{
+  "meta": {
+    "format": "olssigo-map",
+    "version": 4,
+    "id": "map_22222222222222222222222222222222",
+    "parent": null,
+    "saved_at": "2026-10-12T09:00:00.000Z",
+    "cause": {
+      "kind": "extract",
+      "job_id": "job_9c21"
+    },
+    "issued_at": "2026-09-30T00:00:00Z",
+    "made_by": {
+      "model": "hana",
+      "version": "1",
+      "build": "dev-w0123456789ab"
+    },
+    "sampling": {
+      "total": 3,
+      "inferred": 3,
+      "transferred": 0,
+      "skipped": 0,
+      "truncated": false
+    },
+    "options": {
+      "page_checks": true,
+      "cookie_recheck": false,
+      "save_query": true
+    },
+    "rules": {
+      "small_images": "none",
+      "constant_fields": false,
+      "action_fields": false,
+      "hidden_fields": false
+    },
+    "measured": "full",
+    "made": null,
+    "baseline": {
+      "units": {
+        "set_0": {
+          "list_count": 1,
+          "record_count": 3,
+          "structure_hash": "d4d267ba2f8e",
+          "fields": {
+            "text": {
+              "match_rate": 1,
+              "value_rate": 1,
+              "same_in_all": false,
+              "shape": {
+                "digits": "most",
+                "length": "short"
+              }
+            },
+            "text_2": {
+              "match_rate": 1,
+              "value_rate": 1,
+              "same_in_all": false,
+              "shape": {
+                "digits": "most",
+                "length": "short"
+              }
+            }
+          },
+          "paginations": {
+            "0": {
+              "last_linked_page": 3
+            }
+          }
+        },
+        "rec_0": {
+          "match_count": 1,
+          "structure_hash": "c4d9e0aaaaaa",
+          "fields": {
+            "name": {
+              "match_rate": 1
+            }
+          }
+        }
+      }
+    }
+  },
+  "page": {
+    "key": "shop.example.com/item/42#itemaaaaaaaa",
+    "url": "https://shop.example.com/item/42?ref=home",
+    "domain": "shop.example.com",
+    "checked_at": null,
+    "permission": null,
+    "fetch": null,
+    "identity": null,
+    "network": null,
+    "units": {
+      "set_0": null,
+      "rec_0": null
+    }
+  },
+  "extract": {
+    "lists": [
+      {
+        "list_id": "list_0",
+        "key": "job_9c21.list_0",
+        "list_selector": "section",
+        "instance_key": null,
+        "name_header": 0,
+        "block": true,
+        "headers": [
+          {
+            "selector": "h2",
+            "relative": true,
+            "soft": false,
+            "hidden_parts": [
+              "span.blind"
+            ]
+          }
+        ],
+        "paginations": [
+          {
+            "selector": "div.pager",
+            "relative": true,
+            "soft": false,
+            "kind": "numbered",
+            "links_selector": "div.pager a[href]",
+            "url_pattern": {
+              "template": "https://board.example/list?p={v}",
+              "first": 1,
+              "step": 1
+            },
+            "hidden_parts": [
+              "span.blind"
+            ]
+          }
+        ],
+        "sets": [
+          {
+            "set_id": "set_0",
+            "key": "job_9c21.set_0",
+            "record_selector": "li",
+            "fields": [
+              {
+                "key": "text",
+                "selector": ":self",
+                "type": "TEXT",
+                "attr": "text",
+                "is_hidden": false,
+                "subtype": "text",
+                "role": "value",
+                "votes": {
+                  "for": 3,
+                  "n": 3
+                },
+                "margin": 0.96,
+                "inferred": true
+              },
+              {
+                "key": "text_2",
+                "selector": "span",
+                "type": "TEXT",
+                "attr": "text",
+                "is_hidden": false,
+                "hidden_parts": [
+                  "em.tip",
+                  "i"
+                ],
+                "subtype": "text",
+                "role": "value",
+                "votes": {
+                  "for": 3,
+                  "n": 3
+                },
+                "margin": 0.97,
+                "inferred": true
+              }
+            ],
+            "headings": [],
+            "actions": [],
+            "name": null,
+            "renamed": false,
+            "off": false
+          }
+        ]
+      }
+    ],
+    "records": [
+      {
+        "record_id": "rec_0",
+        "key": "job_9c21.rec_0",
+        "selector": "aside.seller",
+        "fields": [
+          {
+            "key": "name",
+            "selector": ".nm",
+            "type": "TEXT",
+            "attr": "text",
+            "is_hidden": false,
+            "subtype": null,
+            "role": null,
+            "votes": null,
+            "margin": null,
+            "inferred": true
+          }
+        ],
+        "headings": [],
+        "actions": [],
+        "name": null,
+        "renamed": false,
+        "off": false
+      }
+    ]
+  }
+}
