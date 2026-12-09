@@ -8,6 +8,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
+from olssigo.advice import advise
 from olssigo.constants import UnitKind, Verdict
 from olssigo.place import UnitPlace
 from olssigo.reader import Document, Result, _node, _retry_after
@@ -65,7 +66,9 @@ class Page(Document):
     several maps match a `no_map` address; read with `map=`), `page_id` (None for a map file), `page_key`, `lists` and
     `single_records` (per unit: verdict, reasons, boxes and rows, signals), `signals`, `units` (the same per unit, one
     `UnitResult` each), `next_page`, `map_id`, `map_role` (`olssigo.MapRole`), `retry_after`, `same_page`, `page_no`,
-    `vendors_seen`, `read_without` and `events` (`olssigo.Event`s). The JSON holds the usable rows under `records`."""
+    `vendors_seen`, `challenge_marks` (the page looks like a human check — see `olssigo.advice`), `read_without`,
+    `advice` (`olssigo.Advice`s — what to try next, cheapest first; empty when the data is usable) and `events`
+    (`olssigo.Event`s). The JSON holds the usable rows under `records`."""
 
     def records(self, *, list_key: Optional[str] = None, all_units: bool = False) -> List[Dict[str, Any]]:
         """Flat rows, each led by `list_key`. By default only units whose verdict is `ok` or `degraded`, so a `stale`
@@ -147,9 +150,11 @@ def _usable_rows(rows: List[Dict[str, Any]], units: List[Mapping[str, Any]]) -> 
 
 
 def page_of(result: Result, *, status: Optional[int] = None, headers: Optional[Mapping[str, str]] = None,
-            page_key: Optional[str] = None, page_id: Optional[str] = None) -> Page:
+            page_key: Optional[str] = None, page_id: Optional[str] = None, rendered: bool = False,
+            final_url: Optional[str] = None, hints: Optional[Mapping[str, Any]] = None) -> Page:
     """The `Page` of a reader `Result`. `needs_browser` replaces the verdict unless it is `blocked` or a response
-    word (the same order as `reader.raise_for`)."""
+    word (the same order as `reader.raise_for`). `hints` are the map's fetch hints for the advice (`viewport`,
+    `locale`, `wait_for`, `delay`, `proxy`, `sign_in`, and `antibot` — the vendors the map already knew)."""
     inner = result["page"]
     verdict = inner["verdict"]
     plain = result.to_dict()
@@ -159,8 +164,14 @@ def page_of(result: Result, *, status: Optional[int] = None, headers: Optional[M
         verdict = "needs_browser"
         reasons = [_NEEDS_BROWSER] + reasons
     retry = None
-    if (verdict == "blocked" and status == 429) or verdict == "unavailable":
+    if (verdict == "blocked" and status in (429, 503)) or verdict == "unavailable":
         retry = _retry_after(headers)
+    vendors = list(inner["vendors_seen"])
+    known = set((hints or {}).get("antibot") or ())
+    marks = bool(inner.get("challenge_marks"))
+    advice = [] if verdict in USABLE else advise(
+        verdict, reasons, status=status, retry_after=retry, rendered=rendered, marks=marks, vendors=vendors,
+        new_vendors=[v for v in vendors if v not in known], hints=hints, final_url=final_url)
     used = result.get("map_used") or {}
     signals = {item["key"]: item.get("signals") for item in lists + singles}
     rows = [dict(row) for row in result.flat()]
@@ -173,22 +184,27 @@ def page_of(result: Result, *, status: Optional[int] = None, headers: Optional[M
         "next_page": _next_page(lists),
         "map_id": used.get("map_id", inner.get("map_id")), "map_role": used.get("role"),
         "retry_after": retry, "same_page": inner["same_page"], "page_no": inner["page_no"],
-        "vendors_seen": list(inner["vendors_seen"]), "read_without": list(inner["read_without"]), "events": [],
+        "vendors_seen": vendors, "challenge_marks": marks, "read_without": list(inner["read_without"]),
+        "advice": advice, "events": [],
     }))
     dict.__setitem__(page, "_roles", dict(result.get("_roles") or {}))
     dict.__setitem__(page, "_places", dict(result.get("_places") or {}))
     return page
 
 
-def no_map(url: Optional[str], why: str, page_no: int = 1, candidates: Optional[List[str]] = None) -> Page:
-    """The `Page` for an address no map covers, or several do (`candidates`: their Page IDs)."""
+def no_map(url: Optional[str], why: str, page_no: int = 1, candidates: Optional[List[str]] = None, *,
+           missing: str = "none", group_id: Optional[str] = None) -> Page:
+    """The `Page` for an address no map covers, or several do (`candidates`: their Page IDs). `missing` says why for
+    the advice: `several`, `not_loaded` (its group `group_id` is not loaded), `too_new` or `none`."""
     return Page(_node({
         "format": FORMAT, "sdk": _sdk_version(), "url": url,
         "verdict": Verdict.NO_MAP.value, "ok": False, "reasons": [why], "candidates": list(candidates or []),
         "page_id": None, "page_key": None,
         "records": [], "_all_records": [], "lists": [], "single_records": [], "signals": {}, "next_page": None,
         "map_id": None, "map_role": None,
-        "retry_after": None, "same_page": None, "page_no": page_no, "vendors_seen": [], "read_without": [],
+        "retry_after": None, "same_page": None, "page_no": page_no, "vendors_seen": [], "challenge_marks": False,
+        "read_without": [],
+        "advice": advise("no_map", [why], map_missing=missing, candidates=list(candidates or []), group_id=group_id),
         "events": [],
     }))
 

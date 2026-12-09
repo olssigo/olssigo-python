@@ -26,6 +26,9 @@ class Thresholds:
       → `degraded`.
     - `field_empty_min_expected` (0 or more): a list's field with no value at all, where the scan's share of records
       with a value times the records read now is at least this → `degraded`.
+    - `page_shrink_ratio` (0–1): the page read (not rendered) has fewer elements than this share of the map's page at
+      scan time, and the unit has a `stale` reason → `blocked` (another screen came instead of the page).
+    - `rendered_shrink_ratio` (0–1): the same for a page read with `rendered=True`, against the map's rendered page.
     """
     record_ratio_low: float = _TABLE["record_ratio_low"]
     record_ratio_high: float = _TABLE["record_ratio_high"]
@@ -33,13 +36,16 @@ class Thresholds:
     stale_field_share: float = _TABLE["stale_field_share"]
     pager_min_pages: int = int(_TABLE["pager_min_pages"])
     field_empty_min_expected: float = _TABLE["field_empty_min_expected"]
+    page_shrink_ratio: float = _TABLE["page_shrink_ratio"]
+    rendered_shrink_ratio: float = _TABLE["rendered_shrink_ratio"]
 
     def __post_init__(self) -> None:
         for f in fields(self):
             value = getattr(self, f.name)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise TypeError(f"Thresholds.{f.name} is a number, not {value!r}")
-        for name in ("record_ratio_low", "field_drop", "stale_field_share"):
+        for name in ("record_ratio_low", "field_drop", "stale_field_share", "page_shrink_ratio",
+                     "rendered_shrink_ratio"):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f"Thresholds.{name} is between 0 and 1, not {getattr(self, name)!r}")
         if self.field_empty_min_expected < 0:

@@ -107,6 +107,33 @@ def field_emptied(rate: Optional[float], miss: Optional[float], count: Optional[
     return miss >= 1 and rate > 0 and count is not None and least is not None and rate * count >= least
 
 
+def _count(v: Any) -> Optional[int]:
+    """A whole number 0 or more, else None (unknown)."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def other_page(baseline: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
+               thresholds: Mapping[str, float], single: bool) -> List[str]:
+    """The `blocked` reason when the page read is not the map's page (a block, check, sign-in or maintenance screen),
+    for a unit that already has a stale reason. ① The page shrank: its elements (body and below) against the map's
+    size of the same kind — a rendered read against `rendered_elements` (`rendered_shrink_ratio`), a plain one against
+    `raw_elements` (`page_shrink_ratio`). ② With no size to compare, a rendered page has fewer elements than the
+    records the list had at scan time (counted on a rendered page — a plain shell of a script-drawn list is smaller
+    and still the page). Unknown values are never compared."""
+    elements = _count(_get(after, "fetch", "elements"))
+    if elements is None:
+        return []
+    rendered = _get(after, "fetch", "rendered") is True
+    size = _count(_get(before, "fetch", "rendered_elements" if rendered else "raw_elements"))
+    if size is not None:
+        ratio = thresholds["rendered_shrink_ratio" if rendered else "page_shrink_ratio"]
+        return [f"page elements {size} -> {elements}"] if elements < size * ratio else []
+    records = _count(baseline.get("record_count"))
+    if rendered and not single and records is not None and elements < records:
+        return [f"page elements {elements} < records {records}"]
+    return []
+
+
 def judge(baseline: Mapping[str, Any], observed: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
           thresholds: Mapping[str, float], single: bool = False, counts: bool = True) -> Tuple[str, List[str]]:
     """(verdict, reasons) for one unit. `counts=False` (page 2 and later) skips the record-count comparison, since a
@@ -190,6 +217,7 @@ def judge(baseline: Mapping[str, Any], observed: Mapping[str, Any], before: Mapp
     if stale and _get(after, "network", "antibot", "detected") is True and \
             _get(before, "network", "antibot", "detected") is not True:
         blocked.append("bot protection appeared")
+    blocked.extend(other_page(baseline, before, after, thresholds, single) if stale else [])
     status = _get(after, "fetch", "status")
     if status in BLOCKED_STATUS:
         blocked.append(f"http {status}")

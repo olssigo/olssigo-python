@@ -68,6 +68,9 @@ page = olssigo.read(html, url, map=m,
                     rendered=False)                      # True if the HTML came from a browser
 ```
 
+Pass `rendered=True` when a browser fetched the HTML: the page is then measured against the map's rendered page, so a
+block screen that replaced a page drawn by scripts is `blocked` too (with `False` it is measured against the raw HTML).
+
 Say which map in one of two ways:
 
 - `map=` — a line of `maps()`, a Page ID (`pg_…`), a page alias or a map file (`dict`). The usual way: the address may
@@ -87,7 +90,9 @@ A name on two pages raises `ValueError` — give each page its own name, or use 
 | `units` · `verdict_for()` | the same per unit in one place, and the verdict over the units you keep (below, "Keeping what you need") |
 | `reasons` | why, in words. For people; compare `verdict` and `signals` in code |
 | `events` | what happened during this read (below) |
-| `page_id` · `map_id` · `retry_after` · `to_dict()` | |
+| `advice` | what to try next, cheapest first, with the evidence — empty when the data can be used (below, "What to try") |
+| `retry_after` | seconds to wait, when the site said so: a 429, a 503 with `Retry-After`, or `unavailable` |
+| `page_id` · `map_id` · `to_dict()` | |
 
 A row of `records()`:
 
@@ -109,18 +114,59 @@ and a `cached_maps` event), and `olssigo.errors.ServerMismatch` when the server 
 older than this SDK). `read()` raises only for wrong arguments, and for the verdicts you list in `raise_on`. Every
 error is an `olssigo.errors.OlssigoError`.
 
+`page.advice` gives the same in code, cheapest first, with the evidence.
+
 | Verdict | Meaning | What to do |
 |---|---|---|
 | `ok` · `degraded` | the map fits (`degraded`: some fields empty or the count changed a lot) | use the data |
 | `stale` | the map no longer fits. An empty list is also `stale`: check `signals[key]["records"]["now"]` | rescan in the extension, or `rebuild()` |
 | `needs_browser` | the plain HTML has no records | fetch with a browser, `rendered=True` |
-| `blocked` | 403 · 429 · 503, or a challenge page | change how you fetch, see `retry_after` |
+| `blocked` | 403 · 429 · 503, a challenge page, or a page much smaller than the map's (a block, check or sign-in screen) | change how you fetch, see `retry_after` |
 | `gone` · `unavailable` | 404 · 410 / 500 · 502 · 504 | remove the page / try later |
 | `moved` | redirected away from the map's page | check the address or sign-in |
 | `no_map` | no map covers this address, several do, or its group was not loaded (event `map_not_loaded`) | scan it, pass `map=`, or `maps(group=…)` |
 
 Compare with the constants (`Verdict.STALE`), not text. Each constant is also its text, so stored values compare
 equally.
+
+## What to try
+
+The verdict says what happened; `page.advice` says what to try next — a list of `Advice`, cheapest first. Each has a
+`kind` (`AdviceKind`), `why` (the evidence it rests on — advice is a guess, so read it), `data` (the values to try
+it with; `None` when unknown) and `text` (one sentence for people). It is empty when the data can be used. The SDK
+tries none of it: your code fetches.
+
+```python
+from olssigo import AdviceKind
+
+for a in page.advice:
+    if a.kind == AdviceKind.RENDER:        # your browser at a.data["viewport"], waiting for a.data["wait_for"]
+        html = browser_fetch(url, a.data)
+        page = olssigo.read(html, url, rendered=True)
+    elif a.kind == AdviceKind.WAIT:        # a.data["retry_after"] seconds
+        schedule_later(url, a.data["retry_after"])
+    elif a.kind == AdviceKind.CHALLENGE:   # a person should look
+        alert(url, a.text, a.why)
+    break                                  # the first is the cheapest
+```
+
+| `AdviceKind` | When |
+|---|---|
+| `WAIT` | the site asked to wait (429, or 503 with `Retry-After`) — `data.retry_after` |
+| `SLOW_DOWN` | after a wait or a block — leave at least the map's delay between requests (`data.delay`) |
+| `RETRY_LATER` | `unavailable` — `data.retry_after` |
+| `RENDER` | `needs_browser`, or a block read from plain HTML — `data.viewport` · `locale` · `wait_for` |
+| `SIGN_IN` | the page needs sign-in now |
+| `CHANGE_NETWORK` | a block with no sign of a human check — `data.proxy` (the one set for the page, if any) |
+| `CHALLENGE` | the page looks like a human check, or bot protection is new — `data.vendors` |
+| `CHECK_ADDRESS` | `moved` — `data.final_url` |
+| `REMOVE` | `gone` |
+| `RESCAN` | `stale` — rescan in the extension, or `rebuild()` |
+| `STOP` | robots.txt now disallows the page |
+| `SCAN` · `CHOOSE_MAP` · `LOAD_GROUP` · `UPGRADE` | `no_map` — no map (`SCAN`), several (`CHOOSE_MAP`, `data.candidates`), its group not loaded (`LOAD_GROUP`, `data.group_id`), or the map is newer than this SDK reads (`UPGRADE`) |
+
+The full table, with the evidence each row looks at, is in the
+[guide](https://github.com/olssigo/olssigo-python/blob/main/docs/guide.md#what-to-try).
 
 ## Keeping what you need, across many pages
 
@@ -332,6 +378,7 @@ What you read never goes to the server.
 
 - Fetch pages, click, scroll or wait. Fetching is yours.
 - Get past bot protection.
+- Follow its own advice: `page.advice` says what to try; your code tries it. It never suggests a way past a block.
 - Store your data, schedule runs, or send alerts.
 
 ## Examples

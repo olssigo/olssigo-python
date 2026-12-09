@@ -1,5 +1,6 @@
 """A rebuilt map is measured by the server from the material the SDK sends with the rebuild — the structure of the
-page fetched without cookies, its status and the next-page links; never the HTML or its text. The SDK measures nothing:
+page fetched without cookies, its status, the next-page links and the captured screen's element count; never the
+HTML or its text. The SDK measures nothing:
 the adopt carries only the candidate's hash, and the adopted map is the server's candidate as it is.
 """
 
@@ -64,7 +65,7 @@ class K29TheMaterialLeaves(Case):
         self.kit(auto_replace=True).rebuild(captured(page, raw=raw(), rel_next=[3, 7]))
         body = self.server.rescan_bodies[-1]
         self.assertEqual(body["material"], {"raw": {"skeleton": SKELETON}, "rel_next": [3, 7],
-                                            "page": {"fetch": {"status": 200}}})
+                                            "rendered_elements": None, "page": {"fetch": {"status": 200}}})
         sent = json.dumps(body)
         self.assertNotIn(marker, sent, "page text left the SDK")
         self.assertNotIn("<", sent, "HTML left the SDK")
@@ -83,6 +84,35 @@ class K29TheMaterialLeaves(Case):
         material = self.server.rescan_bodies[-1]["material"]
         self.assertNotIn("page", material)
         self.assertEqual(material["rel_next"], [2])
+
+    def test_K29_the_material_carries_the_rendered_page_size(self) -> None:
+        """The captured screen's element count goes as `rendered_elements` — the server writes it in the map, and the
+        verdict uses it to tell whether a later page is the same page. Unknown, or a screen taken far down an infinite
+        list (more than SCROLLED_FAR_SCREENS window heights), sends null."""
+        from olssigo import settings
+        height = 900
+        far = height * settings.SCROLLED_FAR_SCREENS
+        cases = [({"element_count": 3405}, 3405), ({"element_count": 0}, 0), ({}, None),
+                 ({"element_count": 3405, "scroll": {"x": 0, "y": height}}, 3405),
+                 ({"element_count": 3405, "scroll": {"x": 0, "y": far}}, 3405),
+                 ({"element_count": 9000, "scroll": {"x": 0, "y": far + 1}}, None)]
+        for bad in (-1, True, 1.5, "19"):
+            cases.append(({"element_count": bad}, None))
+        for given, want in cases:
+            with self.subTest(given=given):
+                self.kit(auto_replace=True).rebuild(captured(html_v2(), raw=raw(), **given))
+                self.assertEqual(self.server.rescan_bodies[-1]["material"]["rendered_elements"], want)
+
+    def test_K29_the_page_size_stays_in_the_material(self) -> None:
+        """The rebuild request outside the material is what it was: the count is neither a top-level field nor in the
+        nodes."""
+        self.kit(auto_replace=True).rebuild(captured(html_v2(), raw=raw(), element_count=3405))
+        body = self.server.rescan_bodies[-1]
+        self.assertEqual(set(body) - {"model"},
+                         {"map_id", "url", "nodes", "hidden_nodes", "viewport", "scroll", "material"})
+        outside = json.dumps({k: v for k, v in body.items() if k != "material"})
+        self.assertNotIn("rendered_elements", outside)
+        self.assertNotIn("element_count", outside)
 
     def test_K29_the_adopt_carries_only_the_hash(self) -> None:
         kit = self.kit(auto_replace=True)

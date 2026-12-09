@@ -9,7 +9,7 @@ from __future__ import annotations
 from enum import Enum
 
 __all__ = ["Verdict", "EventKind", "RebuildStatus", "RebuildReason", "AutoReplace", "MapRole", "RobotsState",
-           "PagerKind", "LogLevel", "FetchMode", "UnitKind"]
+           "PagerKind", "LogLevel", "FetchMode", "UnitKind", "AdviceKind"]
 
 
 class _Text(str, Enum):
@@ -147,3 +147,22 @@ class LogLevel(_Text):
     WARNING = "warning"
     ERROR = "error"
     OFF = "off"
+
+
+class AdviceKind(_Text):
+    """`advice.kind`: what to try next after a read (`page.advice`, cheapest first — see the README's "What to try")."""
+    WAIT = "wait"
+    SLOW_DOWN = "slow_down"
+    RETRY_LATER = "retry_later"
+    RENDER = "render"
+    SIGN_IN = "sign_in"
+    CHANGE_NETWORK = "change_network"
+    CHALLENGE = "challenge"
+    CHECK_ADDRESS = "check_address"
+    REMOVE = "remove"
+    RESCAN = "rescan"
+    STOP = "stop"
+    SCAN = "scan"
+    CHOOSE_MAP = "choose_map"
+    LOAD_GROUP = "load_group"
+    UPGRADE = "upgrade"

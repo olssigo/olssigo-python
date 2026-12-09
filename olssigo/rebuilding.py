@@ -421,15 +421,31 @@ def measured_of(the_map: Map) -> str:
     return measured if measured in ("full", "partial") else "none"
 
 
+def _rendered_elements(captured: Mapping[str, Any]) -> Optional[int]:
+    """How many elements the captured screen had (its body and everything under it), or None when unknown or when
+    the capture was taken far down the page, where a scrolled list has grown past the page's own size."""
+    count = captured.get("element_count")
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        return None
+    scroll, view = captured.get("scroll"), captured.get("viewport")
+    y = scroll.get("y") if isinstance(scroll, Mapping) else None
+    height = view.get("height") if isinstance(view, Mapping) else None
+    if (isinstance(y, (int, float)) and not isinstance(y, bool) and isinstance(height, (int, float))
+            and not isinstance(height, bool) and height > 0 and y > height * settings.SCROLLED_FAR_SCREENS):
+        return None
+    return count
+
+
 def _material_of(captured: Mapping[str, Any]) -> Dict[str, Any]:
     """What the server measures the candidate from — the structure of the page fetched without cookies (tags,
-    classes, positions, value shape steps; no text, no addresses), its status, and the node numbers of next-page
-    links. Without a structure (not fetched, too large) it goes without one and the server leaves those values
-    unknown."""
+    classes, positions, value shape steps; no text, no addresses), its status, the node numbers of next-page
+    links and the size of the captured screen (its element count). Without a structure (not fetched, too large) it
+    goes without one and the server leaves those values unknown."""
     given = captured.get("raw")
     raw: Mapping[str, Any] = given if isinstance(given, Mapping) else {}
     material: Dict[str, Any] = {"rel_next": [n for n in captured.get("rel_next") or []
-                                             if isinstance(n, int) and not isinstance(n, bool) and n >= 0]}
+                                             if isinstance(n, int) and not isinstance(n, bool) and n >= 0],
+                                "rendered_elements": _rendered_elements(captured)}
     if isinstance(raw.get("skeleton"), list):
         material["raw"] = {"skeleton": raw["skeleton"]}
     status = raw.get("status")

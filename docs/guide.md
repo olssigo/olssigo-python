@@ -222,7 +222,9 @@ you can write, or `MemoryCache()` to say so. What you read never goes to the ser
 | `page.signals` | per unit key — the scan's numbers next to this read's (see below) |
 | `page.next_page` | the next page's address, when the map has a pager |
 | `page.map_id` · `page.map_role` | which map read it — `current`, or `spare` (another extraction of the page — `MapRole`) |
-| `page.retry_after` | seconds, when a 429 or a site failure said so |
+| `page.retry_after` | seconds to wait, when the site said so: a 429, a 503 with `Retry-After` (also on `PageBlocked.retry_after`), or `unavailable` |
+| `page.advice` | what to try next — `Advice`s, cheapest first, each with `kind` · `why` · `data` · `text`; empty for `ok` and `degraded` (below, "What to try") |
+| `page.challenge_marks` | the page looks like a human check (below, "What to try") — only the advice uses it |
 | `page.to_dict()` · `page.to_json()` | plain JSON (the rows are its `records`) |
 
 ### What a map reads
@@ -270,11 +272,13 @@ What each verdict means:
 | `ok` · `degraded` | the map fits (`degraded`: some fields came back empty or the count changed a lot) | use the data |
 | `stale` | the map no longer fits the page — also when a list comes back empty. For a page whose list may rightly be empty (no search results, no posts today), look at `page.signals[key]["records"]["now"]` | rescan it in the extension, or `rebuild` |
 | `needs_browser` | the plain HTML has no records (the map says so, or the page turned into a script page) | fetch with a browser, `read(..., rendered=True)` |
-| `blocked` | 403 · 429 · 503, or a challenge page | change how you fetch (`page.retry_after`) — a rescan will not help |
+| `blocked` | 403 · 429 · 503, a challenge page, or a page much smaller than the map's — another screen came instead (a block, check, sign-in or maintenance screen), reasons `page elements 3405 -> 19` or `page elements 19 < records 40` | change how you fetch (`page.retry_after`) — a rescan will not help |
 | `gone` | 404 · 410 | the page is gone — tidy it up in your drawer |
 | `unavailable` | 500 · 502 · 504 | try again later |
 | `moved` | you asked for the map's page and were sent to another (`final_url` — home page, sign-in). Asking for another address that lands on the map's page is not moved | check the address or the sign-in |
 | `no_map` | none of your maps covers this address — or several on its path do (`page.candidates`) | scan it in the extension — or pass `map=` |
+
+`page.advice` gives the same in code, cheapest first, with the evidence (below, "What to try").
 
 `gone`, `unavailable` and `moved` are told from the response before the verdict table; then the table decides, the
 same as the extension. When your `url` has no map but
@@ -285,11 +289,64 @@ key — make a new one in the console), `ServerUnavailable` (no answer and nothi
 does not take the SDK's requests — a path it does not have, or the first list refused; e.g. a server older than this
 SDK, or `base_url` pointing elsewhere; `err.path`), `UnknownMapVersion` (only for a map file you pass to `read(map=…)`
 that is newer than this SDK reads — `pip install -U olssigo`), and `ValueError` · `TypeError` for wrong arguments. A verdict you list in `raise_on` raises its exception, carrying the page
-(`err.result`): `MapStale` (with `err.units`) · `NeedsBrowser` · `PageBlocked` · `PageGone` · `PageUnavailable`
+(`err.result`): `MapStale` (with `err.units`) · `NeedsBrowser` · `PageBlocked` (with `err.retry_after` for a 429 or a 503 with `Retry-After`) · `PageGone` · `PageUnavailable`
 (with `err.retry_after`) · `PageMoved` (`err.final_url`) · `NoMap`.
 
 The result types come from `olssigo` too, for your type hints: `Page` (`read`), `MapList` · `MapLine` (`maps`,
 `revert`), `Rebuild` (`rebuild` · `rebuild_result` · `adopt`), `FetchPlan`, `Schema`.
+
+## What to try
+
+The verdict says what happened. `page.advice` says what to try next: a list of `Advice`, cheapest first. Advice is a
+guess from what the read saw — read `why` (the evidence) before you follow it. The verdict stays as it is, and the
+SDK tries nothing itself: it does not fetch, retry, open a browser or use a proxy. It never suggests a way past a
+block (no captcha solving); for a human check it suggests slowing down, a session a person has already verified, or
+the site's official API.
+
+| Field | Meaning |
+|---|---|
+| `kind` | `AdviceKind` |
+| `why` | the evidence: the page's reasons, and for a block also `read without a browser` · `human-check marks on the page` · `bot protection now seen: <vendors>` |
+| `data` | the values to try it with — fixed per kind, `None` when unknown (below) |
+| `text` | one sentence for people (logs, messages) |
+
+The order, by verdict (the first row that applies):
+
+| Verdict · evidence | Advice, in order | `data` |
+|---|---|---|
+| `ok` · `degraded` | none | |
+| `blocked` · `robots.txt now disallows` | `STOP` | |
+| `blocked` · `sign-in now required` | `SIGN_IN` | |
+| `blocked` · `http 429`, or `http 503` with `Retry-After` | `WAIT` → `SLOW_DOWN` | `retry_after` · `delay` |
+| `blocked` · anything else (another page, 403, 503 without `Retry-After`, new bot protection), read from plain HTML | `RENDER` → `CHALLENGE` when the page has human-check marks, else `CHANGE_NETWORK` | `viewport` · `locale` · `wait_for` / `vendors` / `proxy` |
+| the same, read with `rendered=True`, with human-check marks or new bot protection | `CHALLENGE` → `SLOW_DOWN` | `vendors` · `delay` |
+| the same, read with `rendered=True`, neither | `CHANGE_NETWORK` → `SLOW_DOWN` | `proxy` · `delay` |
+| `unavailable` | `RETRY_LATER` | `retry_after` |
+| `needs_browser` | `RENDER` | `viewport` · `locale` · `wait_for` |
+| `moved` | `CHECK_ADDRESS`, then `SIGN_IN` if the map's page needed sign-in | `final_url` |
+| `gone` | `REMOVE` | |
+| `stale` | `RESCAN` (rescan in the extension, or `rebuild()`) | |
+| `no_map` | `CHOOSE_MAP` (several maps fit), `LOAD_GROUP` (its group is not loaded), `UPGRADE` (the map is newer than this SDK reads), else `SCAN` | `candidates` / `group_id` |
+
+The values come from the map's fetch hints (`fetch_plan(map)` — `viewport`, `locale`, `wait_for`, `delay`, and `proxy`
+only when one was set for the page in the extension; otherwise `None`) and from the response (`retry_after` from
+`Retry-After`, `final_url`). `vendors` are the bot-protection vendors seen on this page; "new" means the map did not
+have them.
+
+**Human-check marks** (`page.challenge_marks`): a `script` or `iframe` address, or an element's `id`, `class` or `name`,
+contains `captcha` or `challenge` (any case), and the page has an `input`. The verdict never uses this — sign-in and
+comment forms of ordinary pages carry such widgets — and the advice looks at it only after a `blocked` read.
+
+```python
+from olssigo import AdviceKind
+
+page = olssigo.read(html, url)
+first = page.advice[0] if page.advice else None
+if first and first.kind == AdviceKind.RENDER:
+    page = olssigo.read(browser_fetch(url, first.data), url, rendered=True)
+elif first:
+    log(url, first.text, first.why)
+```
 
 ## Constants
 
@@ -311,6 +368,7 @@ take either (`raise_on=(Verdict.STALE,)` or `("stale",)`).
 | `FetchMode` | `fetch_plan(map).mode` | `HTTP` · `BROWSER` · `UNKNOWN` |
 | `UnitKind` | `schema(map).units[].kind` | `LIST` · `RECORD` |
 | `LogLevel` | `Olssigo(log_level=...)` | `INFO` · `WARNING` · `ERROR` · `OFF` |
+| `AdviceKind` | `page.advice[].kind` | `WAIT` · `SLOW_DOWN` · `RETRY_LATER` · `RENDER` · `SIGN_IN` · `CHANGE_NETWORK` · `CHALLENGE` · `CHECK_ADDRESS` · `REMOVE` · `RESCAN` · `STOP` · `SCAN` · `CHOOSE_MAP` · `LOAD_GROUP` · `UPGRADE` |
 
 ```python
 from olssigo import EventKind, Verdict
@@ -562,6 +620,13 @@ them here:
 - **Different content in the same structure after a rebuild**: when a rebuilt map's list carries the old key, the new
   content goes on under that key. `map_replaced` lists the key changes, so check what the list now holds.
 - **Values the page does not show**: a layout that leaves a field out reads `ok` without it.
+- **A block screen and a maintenance or error screen**: both are a small page instead of the map's, so both are
+  `blocked` — what to do is the same (leave the map alone), but the verdict does not say which.
+- **A block screen of a page drawn by scripts, read without `rendered=True`**: plain HTML is measured against the
+  map's raw HTML, which for such a page is a small shell, so the block screen does not look smaller and the page reads
+  `stale` (or `needs_browser`). Pass `rendered=True` for HTML from a browser. A map scanned before the page sizes were
+  kept (or scanned far down an endless list) has no size to compare: a rendered read still catches a screen with
+  fewer elements than the scan's records, a plain read does not.
 - **Rows that load when you scroll**: the SDK reads the HTML you give it. Scrolling is part of fetching — the fetch
   hints say only what the scan saw (`grew_on_scroll`), and a list whose rows appeared only after a longer wait, or
   that fills existing rows without adding new ones, reads `False`.

@@ -277,7 +277,7 @@ class Olssigo:
             status, headers: The response, when known — used for `gone` · `unavailable` · `blocked`.
             final_url: Where redirects ended; another page than the map's is `moved`. When no map covers `url`
                 but one covers `final_url`, that map reads it.
-            rendered: The HTML came from a browser.
+            rendered: The HTML came from a browser — its size is then compared with the map's rendered page.
             page_no: Page number in a paged list; from 2 on, record counts are not compared with the scan.
             map: Read with this page's map instead of finding one by `url` — a line of `maps()`, a Page ID, an alias,
                 a map id, an address, or a map file (dict; no `PageOptions`). Without `url`, the page's address
@@ -318,7 +318,10 @@ class Olssigo:
             heads = _pick(list_headers, mine, "list_headers", self.list_headers)
             with self._call(the_map):
                 if the_map is None:
-                    result, page = None, no_map(url, why, page_no, candidates)
+                    lost = [e for e in events if e.kind == "map_not_loaded"]
+                    missing = "several" if len(candidates) > 1 else "not_loaded" if lost else "none"
+                    result, page = None, no_map(url, why, page_no, candidates, missing=missing,
+                                                group_id=(lost[-1].data or {}).get("group_id") if lost else None)
                 else:
                     result = self._read(html, the_map, url or "", use_spares,
                                         dict(status=status, headers=headers, final_url=final_url, page_no=page_no,
@@ -326,10 +329,11 @@ class Olssigo:
                                              pagination=paged,
                                              list_headers=heads))
                     if result is None:                 # newer than this SDK reads, and no spare it reads
-                        page = no_map(url, too_new(newer_version(_raw(the_map))), page_no)
+                        page = no_map(url, too_new(newer_version(_raw(the_map))), page_no, missing="too_new")
                     else:
                         page = page_of(result, status=status, headers=headers, page_key=_identity(the_map)[1],
-                                       page_id=_page_id(the_map))
+                                       page_id=_page_id(the_map), rendered=rendered, final_url=final_url,
+                                       hints=_advice_hints(the_map, url))
             page["events"] = list(events)
         if page.verdict in raising:
             _raise(page, result, status=status, headers=headers, final_url=final_url)
@@ -948,6 +952,14 @@ def _is_page_id(text: str) -> bool:
 
 def _page_id(the_map: Optional[MapLike]) -> Optional[str]:
     return (the_map.head or {}).get("page_id") if isinstance(the_map, Map) else None
+
+
+def _advice_hints(the_map: MapLike, url: Optional[str]) -> Dict[str, Any]:
+    """The map's fetch hints the advice uses — the page's, whichever of its maps read the HTML."""
+    from olssigo.plan import fetch_plan_of
+    plan = fetch_plan_of(_raw(the_map), url)
+    return {"viewport": plan.viewport, "locale": plan.locale, "wait_for": plan.wait_for, "delay": plan.delay,
+            "proxy": plan.proxy, "sign_in": plan.sign_in, "antibot": list(plan.antibot)}
 
 
 def _several_aliased(alias: str, lines: Iterable[Mapping[str, Any]]) -> str:

@@ -17,6 +17,8 @@ REISSUE_THRESHOLDS = {
     "stale_field_share": 0.5,    # half of the judged fields are all empty → stale
     "pager_min_pages": 2,        # a pager that showed page 2+ at scan time and is gone now → degraded
     "field_empty_min_expected": 3,  # no value now where scan share × records read expects this many or more → degraded
+    "page_shrink_ratio": 0.05,   # a plain read below this share of the map's raw page size, unit stale → blocked
+    "rendered_shrink_ratio": 0.05,  # a rendered read below this share of the map's rendered page size → blocked
 }
 
 # ── Reading ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -84,6 +86,9 @@ RESCAN_MIN_SECONDS = 600.0
 RESCAN_WAIT_SECONDS = 0.0
 #: Seconds between two polls while `rebuild` waits.
 RESCAN_POLL_SECONDS = 3.0
+#: A capture taken this many window heights or more down the page (an infinite list grown by scrolling) sends no
+#: rendered page size with a rebuild (same as the browser extension).
+SCROLLED_FAR_SCREENS = 2
 #: Captured screens kept in one client for rebuilds not finished yet (`ready` · `pending`); past it the oldest go —
 #: those rebuilds go on with `rebuild_result(ticket, captured=…)`.
 RESCAN_SCREENS_MAX = 20

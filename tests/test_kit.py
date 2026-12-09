@@ -831,12 +831,13 @@ class T23PageKey(Case):
 
 class T24PublicNames(unittest.TestCase):
     CONSTANTS = ["Verdict", "EventKind", "RebuildStatus", "RebuildReason", "AutoReplace", "MapRole", "RobotsState",
-                 "PagerKind", "LogLevel", "FetchMode", "UnitKind"]
+                 "PagerKind", "LogLevel", "FetchMode", "UnitKind", "AdviceKind"]
 
     def test_T24_the_public_names(self) -> None:
         self.assertEqual(sorted(olssigo.__all__),
                          sorted(["Olssigo", "PageOptions", "Thresholds", "FetchPlan", "Schema", "Page", "MapLine",
-                                 "MapList", "Rebuild", "errors", "Event", "MemoryCache", "DiskCache", "UnitPlace"]
+                                 "MapList", "Rebuild", "errors", "Event", "Advice", "MemoryCache", "DiskCache",
+                                 "UnitPlace"]
                                 + self.CONSTANTS))
         for name in self.CONSTANTS:
             self.assertTrue(getattr(olssigo, name))

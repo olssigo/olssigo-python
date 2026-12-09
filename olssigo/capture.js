@@ -356,6 +356,7 @@ const __probe = () => (() => {
     cookies: String(document.cookie || '').split(';').map((c) => c.split('=')[0].trim()).filter(Boolean),
     meta_robots: meta ? String(meta.getAttribute('content') || '') : null,
     status: navigationStatus(),
+    elements: document.body && document.body.getElementsByTagName ? document.body.getElementsByTagName('*').length + 1 : null,
   };
 
   return (async () => {
@@ -645,6 +646,7 @@ const __collect = () => (() => {
     status: navigationStatus(),
     scroll: { x: scrollX, y: scrollY },
     node_count: nodes.length,
+    element_count: document.body ? document.body.getElementsByTagName('*').length + 1 : null,
     truncated,
     nodes,
     hidden_nodes: hidden.map((h) => ({
@@ -689,6 +691,7 @@ return {
   settled: !!(__settle && __settle.settled),
   truncated: __c.truncated,
   node_count: __c.node_count,
+  element_count: __c.element_count === undefined ? null : __c.element_count,
   nodes: __c.nodes,
   hidden_nodes: __c.hidden_nodes,
   rel_next: Array.isArray(__c.rel_next) ? __c.rel_next : [],

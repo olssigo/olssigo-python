@@ -299,6 +299,30 @@ class Examples(WithServer):
         self.assertEqual(asked, [])
         self.assertIn("robots.txt disallows", said.getvalue())
 
+    def test_fetch_plan_follows_the_render_advice(self) -> None:
+        """A page plain HTTP gets a block screen for: the advice is a browser, so the tab fetches it once more and the
+        read with `rendered=True` is ok. A page that reads ok is fetched once."""
+        mod = self.example("fetch_plan")
+        mod.LAST.clear()
+        sized = map_v1()
+        sized["page"]["fetch"]["raw_elements"] = 2000                  # the map knows the page's size
+        sized["page"].setdefault("permission", {})["robots"] = {"state": "allowed", "crawl_delay": 5}
+        self.server.put("https://board.example/sized", body=sized)
+        kit = Olssigo(PLACEHOLDER_KEY, cache=MemoryCache())
+        line = {ln.url: ln for ln in kit.maps()}["https://board.example/sized"]
+        screen = ('<html><body><h1>Access is temporarily limited</h1><form><input name="a"><input name="b"></form>'
+                  '</body></html>')
+        sys.modules["requests"].get = lambda url, timeout=None: Response(url, screen)  # type: ignore[attr-defined]
+        tab, waits = Tab(html_v1()), []
+        page = mod.read_page(kit, line, tab, sleep=waits.append)
+        self.assertEqual((page.verdict, tab.url), ("ok", "https://board.example/sized"), "read again from the browser")
+        self.assertEqual(len(waits), 1, "the second request waits the site's delay")
+        sys.modules["requests"].get = lambda url, timeout=None: Response(url, html_v1())  # type: ignore[attr-defined]
+        mod.LAST.clear()
+        other = Tab(html_v1())
+        self.assertEqual(mod.read_page(kit, line, other, sleep=waits.append).verdict, "ok")
+        self.assertEqual(other.url, "", "no advice, no browser")
+
     def test_with_asyncio(self) -> None:
         mod = self.example("with_asyncio")
         browser = map_v1()

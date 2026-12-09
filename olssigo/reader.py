@@ -8,6 +8,7 @@ import json
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union, cast
 
 from olssigo import engine, page_key, response, settings
+from olssigo.advice import challenge_marks
 from olssigo.errors import (MapStale, NeedsBrowser, PageBlocked, PageGone, PageMoved, PageUnavailable,
                             UnknownMapVersion)
 from olssigo.observe import baseline_of, observed
@@ -214,7 +215,8 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
       headers add bot-protection evidence and `Retry-After`.
     - `final_url`: where redirects ended; landing on a page other than the map's is `moved`.
     - `page_no`: page of a paged list; from page 2 on, record counts are not compared with the scan.
-    - `rendered`: the HTML came from a browser, so `NeedsBrowser` is not raised.
+    - `rendered`: the HTML came from a browser, so `NeedsBrowser` is not raised, and the page's size is compared with
+      the map's rendered page — pass `True` for browser HTML, so a block screen of a script-drawn page is `blocked`.
     - `check`: raise on a broken page (see `raise_for`); `False` gives only the verdict. Events come either way.
     - `on_event`: your event handler for this read (default: the `olssigo` logger).
     - `thresholds`: overrides of `olssigo.settings.REISSUE_THRESHOLDS`.
@@ -231,7 +233,7 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
     map_page: Dict[str, Any] = raw.get("page") or {}
     fetch: Any = map_page.get("fetch") if isinstance(map_page.get("fetch"), Mapping) else {}
     page = engine.load(html, url, headers, fetch.get("charset"))
-    vendors, scripts, after = _evidence(html, page.doc, headers, fetch, status)
+    vendors, scripts, after = _evidence(html, page.doc, headers, fetch, status, rendered)
     # The response is judged first: gone, unavailable and moved are not the map's problem, so every unit gets that
     # word instead of a verdict from the rules.
     response_word, response_reasons = classify(status, url, final_url, map_page.get("key"), map_page.get("url"))
@@ -254,7 +256,8 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
     result = Result(_node({
         "format": FORMAT, "sdk": _sdk_version(),
         "page": {"url": page.url, "map_id": units.map_id, "same_page": same, "page_no": page_no, "verdict": verdict,
-                 "needs_browser": needs_browser, "vendors_seen": vendors, "read_without": units.read_without},
+                 "needs_browser": needs_browser, "vendors_seen": vendors, "read_without": units.read_without,
+                 "challenge_marks": challenge_marks(page.doc)},
         "lists": units.lists, "records": units.records,
     }))
     dict.__setitem__(result, "_flat", units.flat)
@@ -268,8 +271,11 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
 
 
 def _evidence(html: Union[str, bytes], doc: Any, headers: Optional[Mapping[str, str]], fetch: Mapping[str, Any],
-              status: Optional[int]) -> Tuple[List[str], bool, Dict[str, Any]]:
-    """(bot-protection vendors seen, whether the page has scripts, response facts for the verdict)."""
+              status: Optional[int], rendered: bool = False) -> Tuple[List[str], bool, Dict[str, Any]]:
+    """(bot-protection vendors seen, whether the page has scripts, response facts for the verdict). The page's size is
+    its body and the elements below it, as the map's `raw_elements` · `rendered_elements` count them (parsed as a
+    browser with scripting on parses: `<noscript>` content is text, so a page with markup in `<noscript>` counts a few
+    elements fewer than the map's raw count — never more)."""
     text = html if isinstance(html, str) else None
     if text is None:
         from olssigo.charset import decode
@@ -279,8 +285,13 @@ def _evidence(html: Union[str, bytes], doc: Any, headers: Optional[Mapping[str, 
     vendors = vendors_seen(srcs, text, headers)
     after: Dict[str, Any] = {"network": {"antibot": {"detected": bool(vendors) or status in BLOCKED_STATUS,
                                                      "vendors": vendors}}}
+    fetched: Dict[str, Any] = {"rendered": rendered}
     if status is not None:
-        after["fetch"] = {"status": status}
+        fetched["status"] = status
+    body = doc.first("body")
+    if body is not None:
+        fetched["elements"] = body.end - body.order + 1
+    after["fetch"] = fetched
     return vendors, scripts, after
 
 
@@ -437,7 +448,7 @@ def raise_for(result: Result, *, status: Optional[int] = None, headers: Optional
     if verdict == "blocked":
         reason = http or (reasons[0] if reasons else None)
         raise PageBlocked(f"fetching the page was blocked: {reason or 'blocked'}", result, reason=reason,
-                          retry_after=_retry_after(headers) if status == 429 else None)
+                          retry_after=_retry_after(headers) if status in (429, 503) else None)
     if verdict == "gone":
         raise PageGone(f"the page is gone ({http})", result, reason=http)
     if verdict == "unavailable":

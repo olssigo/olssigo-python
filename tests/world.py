@@ -71,17 +71,21 @@ def nodes(count: int = 40) -> List[Dict[str, Any]]:
 
 def captured(html: str, *, url: str = URL, status: Optional[int] = 200, viewport: Optional[Dict[str, int]] = None,
              languages: Optional[List[str]] = None, raw: Optional[Dict[str, Any]] = None,
-             rel_next: Optional[List[int]] = None) -> Dict[str, Any]:
+             rel_next: Optional[List[int]] = None, element_count: Optional[int] = None,
+             scroll: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
     """The capture script's answer (version 2) — `html` is the rendered page (it stays in the SDK, the screen a
     candidate is checked on); `raw`, when given, is the page fetched again without cookies as its structure
-    (`{status, skeleton, oversize}` — no text); `rel_next` the node numbers of next-page links."""
+    (`{status, skeleton, oversize}` — no text); `rel_next` the node numbers of next-page links; `element_count`, when
+    given, the size of the rendered page (its body and every element under it)."""
     out = {"version": 2, "url": url, "status": status,
            "viewport": viewport or {"width": 1440, "height": 900},
            "languages": languages or ["ko-KR", "ko", "en-US"],
-           "nodes": nodes(), "hidden_nodes": [], "scroll": {"x": 0, "y": 0},
+           "nodes": nodes(), "hidden_nodes": [], "scroll": scroll or {"x": 0, "y": 0},
            "access": {"units": {}}, "html": html, "rel_next": list(rel_next or [])}
     if raw is not None:
         out["raw"] = raw
+    if element_count is not None:
+        out["element_count"] = element_count
     return out
 
 
