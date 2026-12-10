@@ -1,5 +1,6 @@
-"""Maps and the page list — sync the lines, batch-download the chosen groups' map files, and find a page's map in a
-snapshot that reads use without the server and without a lock."""
+"""Maps and the page list — load the lines of a target (a group, or Page IDs), keep them up to date with one change
+cursor, batch-download the target's map files, and find a page's map in a snapshot that reads use without the server
+and without a lock."""
 
 from __future__ import annotations
 
@@ -8,10 +9,11 @@ from dataclasses import dataclass
 import json
 import threading
 from time import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 import urllib.parse
 
 from olssigo import settings
+from olssigo.clock import parse_utc
 from olssigo.errors import ServerMismatch, ServerUnavailable
 from olssigo.events import Event
 from olssigo.page_key import base_of, find as find_page, page_base
@@ -95,14 +97,113 @@ MapLike = Union[Map, Mapping[str, Any]]
 
 def _new_sync() -> Dict[str, Any]:
     return {"layout": _LAYOUT,
-            "cursor": None,          # where the next sync resumes; None until a full list was read
-            "next": None,            # where an unfinished sync resumes
-            "synced_at": None,       # wall-clock time of the last complete sync
-            "sync_after": None,      # wall-clock time before which `maps()` does not sync again
+            "rev": 0,                # writes of this state — a write finding another's merges with it (`_merge`)
+            "cursor": None,          # where the next change sync resumes; None until a target's list was read
+            "cursor_at": None,       # wall-clock time that cursor was asked for — of two, the older is kept
+            "next": None,            # where an unfinished change sync resumes
+            "synced_at": None,       # wall-clock time of the last complete list or change sync
+            "sync_after": None,      # wall-clock time before which `maps()` does not ask for changes again
+            # what was loaded: "group:<id or default>" → {group, scope, next, done} · "pages" → {ids, done}
+            "targets": {},
             "pages": {},             # page key → line (page_id · page_key · url · alias · group_id · map head · spares)
             "groups": None,          # the group tree: {revision, groups}
             "files": {},             # map id → wall-clock time its file was written to the cache
             "too_new": {}}           # map id → its version, for files newer than this SDK reads
+
+
+#: What `maps()` loads: ("group", a group id or "default") or ("pages", Page IDs).
+Target = Tuple[str, Union[str, Tuple[str, ...]]]
+_PAGES = "pages"
+
+
+def _target_key(target: Target) -> str:
+    return _PAGES if target[0] == _PAGES else f"group:{target[1]}"
+
+
+def _tree_of(state: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+    return (state.get("groups") or {}).get("groups") or []
+
+
+def _held(state: Mapping[str, Any], line: Mapping[str, Any]) -> bool:
+    """Whether a loaded target holds this page — its group is in a group target's scope (with the tree now), or its
+    Page ID was asked for."""
+    tree = _tree_of(state)
+    home = _home(tree, line.get("group_id"))
+    for key, entry in (state.get("targets") or {}).items():
+        if key == _PAGES:
+            if line.get("page_id") in (entry.get("ids") or ()):
+                return True
+        elif home in (entry.get("scope") or ()):
+            return True
+    return False
+
+
+def _rescope(state: Dict[str, Any]) -> None:
+    """After the tree changed: a group target whose groups differ loads its list again (its new pages do not come as
+    changes); one whose group is gone is dropped. Then the lines no target holds are dropped."""
+    tree = _tree_of(state)
+    targets = state.setdefault("targets", {})
+    for key in [k for k in targets if k != _PAGES]:
+        entry = targets[key]
+        try:
+            scope = sorted(g for g in _scope(tree, entry["group"]) if isinstance(g, str))
+        except ValueError:
+            del targets[key]                           # the group was deleted
+            continue
+        if scope != entry.get("scope"):
+            entry.update(scope=scope, done=False, next=None)
+    for key in [k for k, ln in state["pages"].items() if not _held(state, ln)]:
+        del state["pages"][key]
+
+
+def _merge(mine: Dict[str, Any], theirs: Mapping[str, Any]) -> None:
+    """Fold a state another process wrote since this one was read into `mine`: both sets of targets and lines, the
+    files, and the older change cursor — the changes after it come again, so a line either one missed is fixed by the
+    next change sync."""
+    targets = mine.setdefault("targets", {})
+    for key, entry in (theirs.get("targets") or {}).items():
+        if key == _PAGES and key in targets:
+            ours = targets[key]
+            ours["ids"] = sorted(set(ours.get("ids") or ()) | set(entry.get("ids") or ()))
+        elif key not in targets or (entry.get("done") and not targets[key].get("done")):
+            targets[key] = copy.deepcopy(dict(entry))
+    for key, line in (theirs.get("pages") or {}).items():
+        if key in mine["pages"]:
+            mine["pages"][key] = _keep_rebuild(line, mine["pages"][key])
+        else:
+            mine["pages"][key] = copy.deepcopy(dict(line))
+    mine.setdefault("files", {}).update({k: v for k, v in (theirs.get("files") or {}).items()
+                                          if k not in mine["files"]})
+    mine.setdefault("too_new", {}).update(theirs.get("too_new") or {})
+    if (theirs.get("groups") or {}).get("revision") is not None and \
+            ((theirs.get("groups") or {}).get("revision") or 0) > ((mine.get("groups") or {}).get("revision") or 0):
+        mine["groups"] = copy.deepcopy(theirs["groups"])
+    older = (theirs.get("cursor_at") or 0) < (mine.get("cursor_at") or 0)
+    if theirs.get("cursor") and (not mine.get("cursor") or older):
+        mine.update(cursor=theirs["cursor"], cursor_at=theirs.get("cursor_at"), next=theirs.get("next"))
+    if theirs.get("sync_after") is not None:
+        mine["sync_after"] = min(mine.get("sync_after") or theirs["sync_after"], theirs["sync_after"])
+    mine["synced_at"] = mine.get("synced_at") or theirs.get("synced_at")
+
+
+def _keep_rebuild(old: Optional[Mapping[str, Any]], new: Mapping[str, Any]) -> Dict[str, Any]:
+    """`new` with the later `last_rebuild` of the two — a rebuild this machine just submitted is not undone by a line
+    the server sent before it heard of it, or by another process's older copy. Its `closed` mark (this cache folder
+    will not resume that rebuild) stays while the id is the same — on either side — and a new id opens it again."""
+    out = dict(new)
+    before = (old or {}).get("last_rebuild")
+    after = new.get("last_rebuild")
+    was = parse_utc(before.get("at")) if isinstance(before, Mapping) else None
+    now = parse_utc(after.get("at")) if isinstance(after, Mapping) else None
+    kept = before if was is not None and (now is None or was > now) else after
+    if not isinstance(kept, Mapping):
+        return out
+    kept = copy.deepcopy(dict(kept))
+    rid = kept.get("id")
+    if rid and any(isinstance(x, Mapping) and x.get("id") == rid and x.get("closed") for x in (before, after)):
+        kept["closed"] = True
+    out["last_rebuild"] = kept
+    return out
 
 
 def _home(tree: List[Mapping[str, Any]], group_id: Optional[str]) -> Optional[str]:
@@ -152,7 +253,8 @@ class _Kit:
     """One snapshot of the page list — its lines and their indexes, made once and never changed. `maps()`, `adopt()`
     and `revert()` make a new one and swap it in whole; a read keeps the one it started with."""
 
-    __slots__ = ("state", "lines", "tree", "by_key", "by_page", "by_alias", "by_id", "by_base", "unpaged", "failed")
+    __slots__ = ("state", "lines", "tree", "by_key", "by_page", "by_alias", "by_id", "by_base", "unpaged", "cut",
+                 "failed")
 
     def __init__(self, state: Optional[Mapping[str, Any]], failed: Iterable[str] = ()) -> None:
         #: The sync state it was made from (None: nothing loaded) — never changed after this.
@@ -166,6 +268,9 @@ class _Kit:
                             key=lambda ln: (_extracted(ln), ln.get("page_key", "")), reverse=True)
         #: map id → the map without its pagers (`pagination=False`), made on first use — the only thing that grows.
         self.unpaged: Dict[str, Any] = {}
+        #: (map id, pagers kept, list keys) → (head, the map with only those units — or the key it lacks), made on
+        #: first use by `read(units=…)`.
+        self.cut: Dict[Any, Any] = {}
         self.by_key: Dict[str, Dict[str, Any]] = {}
         self.by_page: Dict[str, Dict[str, Any]] = {}
         self.by_alias: Dict[str, List[Dict[str, Any]]] = {}
@@ -272,29 +377,47 @@ class _Maps:
         return Map(body, line)
 
     # ── maps(): the server ──────────────────────────────────────────────────────────────────────────────────────────
-    def lines(self, group: Optional[str]) -> List[Tuple[Dict[str, Any], Optional[str]]]:
-        """Load (`load`) and give (line, group id) per page with a map, newest first; only `group` and its subgroups
-        when given."""
-        kit, wanted = self.load(group)
-        return [(dict(ln), home) for ln, home in kit.scoped(wanted)]
+    def lines(self, target: Target) -> List[Tuple[Dict[str, Any], Optional[str]]]:
+        """Load (`load`) and give (line, group id) per page of `target` with a map, newest first."""
+        kit, wanted, ids = self.load(target)
+        return [(dict(ln), home) for ln, home in kit.scoped(wanted)
+                if ids is None or ln.get("page_id") in ids]
 
-    def load(self, group: Optional[str]) -> Tuple[_Kit, Optional[Set[Optional[str]]]]:
-        """Sync the lines when `sync_after` has passed, then batch-download the current and spare map files of `group`
-        (all pages when None) that are not cached. The cache folder's state is read first — another process may have
-        synced already. With no answer, the lines already loaded are used (`cached_maps`)."""
+    def _state(self) -> Dict[str, Any]:
+        """The state in the cache folder (another process may have loaded already), else this process's, else new."""
+        state = self._cache.sync_state()
+        if state is None and self._kit is not None and self._kit.state is not None:
+            state = copy.deepcopy(dict(self._kit.state))
+        if state is None:
+            self._cache.drop_old_lists()
+            state = _new_sync()
+            state["files"] = self._cache.old_sync_files()     # an older layout's files, for the cleanup
+        return state
+
+    def _save(self, state: Dict[str, Any]) -> None:
+        """Write the state; when another process wrote since it was read, merge theirs in first (`_merge`), so
+        neither removes the other's targets."""
+        theirs = self._cache.sync_state()
+        if theirs is not None and theirs.get("rev") != state.get("rev"):
+            _merge(state, theirs)
+            state["rev"] = max(int(theirs.get("rev") or 0), int(state.get("rev") or 0))
+        state["rev"] = int(state.get("rev") or 0) + 1
+        self._cache.put_sync(state)
+
+    def load(self, target: Target) -> Tuple[_Kit, Optional[Set[Optional[str]]], Optional[Set[str]]]:
+        """Ask for what changed since the cursor when `sync_after` has passed (one request for every target loaded),
+        load the list of `target` when it is not loaded (and of any target whose groups changed), then batch-download
+        the current and spare map files of `target` that are not cached. With no answer, the lines already loaded are
+        used (`cached_maps`); a target never loaded raises."""
+        key = _target_key(target)
         with self._lock:
-            state = self._cache.sync_state()
-            if state is None and self._kit is not None and self._kit.state is not None:
-                state = copy.deepcopy(dict(self._kit.state))
-            if state is None:
-                self._cache.drop_old_lists()
-                state = _new_sync()
+            state = self._state()
             before = {k: (ln.get("map") or {}).get("map_id") for k, ln in state["pages"].items()}
             changed = synced = False
             now = time()
-            if state.get("next") or state.get("synced_at") is None or now >= (state.get("sync_after") or 0):
+            if state.get("cursor") and (state.get("next") or now >= (state.get("sync_after") or 0)):
                 try:
-                    self._sync(state)
+                    self._changes(state)
                     synced = True
                 except _Throttled as throttled:
                     state["sync_after"] = now + throttled.seconds
@@ -303,75 +426,175 @@ class _Maps:
                                                             "maps already loaded are used",),
                                         data={"retry_after": throttled.seconds})
                 except ServerUnavailable as err:
-                    if state.get("synced_at") is None:
-                        raise
                     self._client._cached(None, [str(err)])
             failed: Set[str] = set()
             try:
-                tree = (state.get("groups") or {}).get("groups") or []
-                wanted = _scope(tree, group) if group is not None else None
+                synced = self._lists(state, target) or synced    # what the changes brought is kept if this raises
+                tree = _tree_of(state)
+                if target[0] == _PAGES:
+                    wanted, ids = None, set(target[1])
+                else:
+                    wanted, ids = _scope(tree, str(target[1])), None
                 lines = [ln for ln in state["pages"].values() if ln.get("map")
-                         and (wanted is None or _home(tree, ln.get("group_id")) in wanted)]
+                         and (wanted is None or _home(tree, ln.get("group_id")) in wanted)
+                         and (ids is None or ln.get("page_id") in ids)]
                 changed = self._fetch(state, lines, failed) or changed
                 if synced:
                     changed = self._clean(state) or changed
             finally:
-                if changed:
-                    self._cache.put_sync(state)
+                if changed or synced:
+                    self._save(state)
                 earlier = self._kit.failed if self._kit is not None else frozenset()
                 kit = self._swap(state, failed | {m for m in earlier if not self._cache.has_body(m)})
             self._refreshed(before, kit)
             self._too_new(state, lines)
-            self._client._warn_unmatched(state)
-            return kit, wanted
+            self._client._warn_unmatched(state, key)
+            return kit, wanted, ids
 
-    def _sync(self, state: Dict[str, Any]) -> None:
-        """Follow sync pages to the end; a cursor the server rejects starts over from scratch. A 429 on the first
-        request, with lines already loaded, is `_Throttled` (those lines are used); later 429s are waited out."""
-        since = state["next"] or state["cursor"]
-        patient = state.get("synced_at") is None
+    def _lists(self, state: Dict[str, Any], target: Target) -> bool:
+        """Load the list of `target` when it is not loaded, and of every loaded target that must load again (its
+        groups changed, or the change cursor was rejected). Returns whether anything was loaded."""
+        targets = state.setdefault("targets", {})
+        key = _target_key(target)
+        loaded = False
+        if target[0] == _PAGES:
+            held = set((targets.get(_PAGES) or {}).get("ids") or ())
+            asked = [i for i in dict.fromkeys(target[1]) if i not in held]
+            if asked or not (targets.get(_PAGES) or {}).get("done", True):
+                self._load_pages(state, asked, first=not held)
+                loaded = True
+        elif not (targets.get(key) or {}).get("done"):
+            self._load_group(state, str(target[1]), first=key not in targets)
+            loaded = True
+        for other in [k for k, e in targets.items() if k != key and not e.get("done")]:
+            try:
+                if other == _PAGES:
+                    self._load_pages(state, [], first=False)
+                else:
+                    self._load_group(state, targets[other]["group"], first=False)
+                loaded = True
+            except (ServerUnavailable, ValueError) as err:
+                self._client._cached(None, [str(err)])
+        return loaded
+
+    def _load_group(self, state: Dict[str, Any], group: str, *, first: bool) -> None:
+        """The list of one group and its subgroups, followed to the end — again when the tree changed meanwhile. An
+        unknown group is a `ValueError`; with no answer, a group never loaded raises."""
+        key = f"group:{group}"
+        for _ in range(3):                             # the tree may change between two lists
+            entry = state["targets"].setdefault(key, {"group": group, "scope": None, "next": None, "done": False})
+            try:
+                self._follow(state, {"group": group}, entry)
+            except ServerUnavailable:
+                if first:
+                    state["targets"].pop(key, None)
+                raise
+            except _BadCursor as err:
+                state["targets"].pop(key, None)
+                if group == "default":                 # it always has one: the server does not take the request
+                    raise ServerMismatch(err.path, f"it answered 400 {err.code}") from None
+                raise ValueError(f"no group {group!r} in your drawer — a group id from the console, or "
+                                 "\"default\"") from None
+            scope = sorted(g for g in _scope(_tree_of(state), group) if isinstance(g, str))
+            if entry.get("scope") in (None, scope):
+                entry.update(scope=scope, done=True, next=None)
+                return
+            entry.update(scope=scope, next=None)       # loaded with an older tree — load again
+        entry["done"] = True
+
+    def _load_pages(self, state: Dict[str, Any], asked: List[str], *, first: bool) -> None:
+        """The lines of Page IDs, `settings.PAGE_IDS_MAX` a request; all the held ones again when they must reload."""
+        entry = state["targets"].setdefault(_PAGES, {"ids": [], "done": True})
+        if not entry.get("done"):
+            asked = sorted(set(entry.get("ids") or ()) | set(asked))
+            entry["ids"] = []
+        for at in range(0, len(asked), settings.PAGE_IDS_MAX):
+            chunk = asked[at:at + settings.PAGE_IDS_MAX]
+            try:
+                self._follow(state, {"pages": ",".join(chunk)}, {})
+            except _BadCursor as err:
+                raise ServerMismatch(err.path, f"it answered 400 {err.code}") from None
+            except ServerUnavailable:
+                if first and not entry["ids"]:
+                    state["targets"].pop(_PAGES, None)
+                raise
+            entry["ids"] = sorted(set(entry["ids"]) | set(chunk))
+        entry["done"] = True
+
+    def _follow(self, state: Dict[str, Any], target: Mapping[str, str], entry: Dict[str, Any]) -> None:
+        """Follow one target's list to the end (`entry["next"]` holds where it stopped). Its lines go into the table;
+        the first list's cursor becomes the change cursor only when there is none — a kept one is older, and the
+        changes after it come again. A list cursor the server rejects starts that list over."""
+        since = entry.get("next")
+        started = time()
         while True:
             try:
-                answer = self._wire.get("/v1/sdk/sync", {"since": since}, patient=patient)
-            except _BadCursor as err:
-                if since is None:                      # a full list was asked for: the server does not take it
-                    raise ServerMismatch(err.path, f"it answered 400 {err.code}") from None
-                files, too_new = state.get("files") or {}, state.get("too_new") or {}
-                state.update(_new_sync(), files=files, too_new=too_new)
-                since = None
+                answer = self._wire.get("/v1/sdk/sync", {**target, "since": since})
+            except _BadCursor:
+                if since is None:
+                    raise
+                since = entry["next"] = None
                 continue
-            patient = True
-            if since is None:
-                state["pages"] = {}                    # a full list replaces the table, cleared only once it answered
-            for line in answer.get("pages") or []:
-                self._apply(state, line)
             if isinstance(answer.get("groups"), dict):
                 state["groups"] = {"revision": answer["groups"].get("revision"),
                                    "groups": list(answer["groups"].get("groups") or [])}
+            for line in answer.get("pages") or []:
+                self._apply(state, line, held=True)
+            since = answer.get("next_cursor")
+            if since:
+                entry["next"] = since
+                self._save(state)
+                continue
+            if not state.get("cursor"):
+                if not answer.get("resume_cursor"):
+                    raise ServerUnavailable("The map server ended a sync without a cursor to go on from.")
+                state.update(cursor=answer["resume_cursor"], cursor_at=started, next=None,
+                             sync_after=time() + _after(answer))
+            state["synced_at"] = time()
+            return
+
+    def _changes(self, state: Dict[str, Any]) -> None:
+        """What changed in the whole drawer since the cursor, followed to the end and put into the loaded targets (a
+        page moved in comes in, one moved out or deleted goes). A 429 on the first request is `_Throttled` (the lines
+        loaded are used); later 429s are waited out. A cursor the server rejects makes every target load again."""
+        since = state.get("next") or state["cursor"]
+        patient = False
+        started = time()
+        tree_was = (state.get("groups") or {}).get("revision")
+        while True:
+            try:
+                answer = self._wire.get("/v1/sdk/sync", {"since": since}, patient=patient)
+            except _BadCursor:
+                state.update(cursor=None, cursor_at=None, next=None, pages={})
+                for entry in state.setdefault("targets", {}).values():
+                    entry.update(done=False, next=None)
+                return
+            patient = True
+            if isinstance(answer.get("groups"), dict):
+                state["groups"] = {"revision": answer["groups"].get("revision"),
+                                   "groups": list(answer["groups"].get("groups") or [])}
+            for line in answer.get("pages") or []:
+                self._apply(state, line, held=_held(state, line))
             since = answer.get("next_cursor")
             if since:
                 state["next"] = since
-                self._cache.put_sync(state)
+                self._save(state)
                 continue
-            after = answer.get("sync_after_seconds")
-            if not isinstance(after, (int, float)) or isinstance(after, bool) or after <= 0:
-                after = settings.SYNC_INTERVAL_SECONDS
-            state.update(cursor=answer.get("resume_cursor") or state["cursor"], next=None, synced_at=time(),
-                         sync_after=time() + after)
-            if state["cursor"] is None:
-                raise ServerUnavailable("The map server ended a sync without a cursor to go on from.")
-            self._cache.put_sync(state)
+            state.update(cursor=answer.get("resume_cursor") or state["cursor"], cursor_at=started, next=None,
+                         synced_at=time(), sync_after=time() + _after(answer))
+            if (state.get("groups") or {}).get("revision") != tree_was:
+                _rescope(state)
             return
 
     @staticmethod
-    def _apply(state: Dict[str, Any], line: Mapping[str, Any]) -> None:
+    def _apply(state: Dict[str, Any], line: Mapping[str, Any], *, held: bool) -> None:
         key = line.get("page_key")
         if not isinstance(key, str):
             return
-        if line.get("map") is None:
-            state["pages"].pop(key, None)              # the page or its maps were deleted
+        if line.get("map") is None or not held:
+            state["pages"].pop(key, None)              # deleted, or moved out of every target loaded
             return
-        state["pages"][key] = dict(line)
+        state["pages"][key] = _keep_rebuild(state["pages"].get(key), line)
 
     def _fetch(self, state: Dict[str, Any], lines: List[Dict[str, Any]], failed: Set[str]) -> bool:
         """Batch-download, paced, the current and spare map files of `lines` not cached (`settings.BATCH_MAPS_MAX` a
@@ -513,14 +736,65 @@ class _Maps:
             if state is None or line.get("page_key") not in state["pages"]:
                 return
             old = state["pages"][line["page_key"]]
-            state["pages"][line["page_key"]] = dict(line, group_id=line.get("group_id") or old.get("group_id"))
+            state["pages"][line["page_key"]] = _keep_rebuild(old, dict(line, group_id=line.get("group_id")
+                                                                       or old.get("group_id")))
             files = state.setdefault("files", {})
             for head in _heads(state["pages"][line["page_key"]]):
                 map_id = head.get("map_id")
                 if isinstance(map_id, str) and map_id not in files and self._cache.has_body(map_id):
                     files[map_id] = time()
-            self._cache.put_sync(state)
+            self._save(state)
             self._swap(state)
+
+    def last_rebuild(self, page_key: Optional[str]) -> Optional[Mapping[str, Any]]:
+        """The page's `last_rebuild` as the cache folder has it now (another process sharing it may have rebuilt the
+        page since this one loaded), else as this process loaded it."""
+        if not page_key:
+            return None
+        state = self._cache.sync_state()
+        line = (state or {}).get("pages", {}).get(page_key) or self.kit().by_key.get(page_key)
+        return (line or {}).get("last_rebuild")
+
+    def mark_rebuilt(self, page_key: Optional[str], at: str, rescan_id: Optional[str] = None) -> None:
+        """Write that this page was rebuilt at `at` (UTC `…Z`) by the rebuild `rescan_id` into its line, in the cache
+        folder and this process's snapshot — the next `rebuild` of it, in any process sharing the folder, counts from
+        it and resumes it without waiting for the server's line."""
+        mark: Dict[str, Any] = {"at": at, "id": rescan_id} if rescan_id else {"at": at}
+        self._touch(page_key, lambda line: _keep_rebuild({"last_rebuild": mark}, line))
+
+    def close_rebuild(self, page_key: Optional[str], rescan_id: str) -> None:
+        """Mark the page's rebuild `rescan_id` closed — no `rebuild` in a process sharing the cache folder resumes it
+        again. A line that already points at another rebuild is left as it is."""
+        def close(line: Dict[str, Any]) -> Dict[str, Any]:
+            last = line.get("last_rebuild")
+            if isinstance(last, Mapping) and last.get("id") == rescan_id and not last.get("closed"):
+                return dict(line, last_rebuild=dict(last, closed=True))
+            return line
+        self._touch(page_key, close)
+
+    def _touch(self, page_key: Optional[str], change: Callable[[Dict[str, Any]], Dict[str, Any]]) -> None:
+        """Change one page's line in the cache folder and this process's snapshot."""
+        with self._lock:
+            state = self._cache.sync_state()
+            if state is None and self._kit is not None and self._kit.state is not None:
+                state = copy.deepcopy(dict(self._kit.state))
+            if state is None or page_key not in state["pages"]:
+                return
+            line = state["pages"][page_key]
+            changed = change(dict(line))
+            if changed == line:
+                return
+            state["pages"][page_key] = changed
+            self._save(state)
+            self._swap(state)
+
+
+def _after(answer: Mapping[str, Any]) -> float:
+    """The answer's `sync_after_seconds`, else the default."""
+    after = answer.get("sync_after_seconds")
+    if not isinstance(after, (int, float)) or isinstance(after, bool) or after <= 0:
+        return settings.SYNC_INTERVAL_SECONDS
+    return float(after)
 
 
 def _batch(answer: Any, chunk: List[str]) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str], List[str]]:

@@ -69,7 +69,7 @@ class L02MapsLoadsOnce(Case):
 
     def test_L02_one_list_and_every_current_file_then_reads_are_free(self) -> None:
         kit = self.kit()
-        lines = kit.maps()
+        lines = kit.maps(group="default")
         self.assertEqual(self.lists(), 1)
         self.assertEqual(sorted(self.server.batched),
                          sorted([self.a["meta"]["cause"]["job_id"], self.b["meta"]["cause"]["job_id"]]),
@@ -103,16 +103,16 @@ class L03Groups(Case):
         self.assertEqual([(m.url, m.group) for m in first], [(A, "grp_a")])
         second = kit.maps(group="grp_b")
         self.assertEqual([(m.url, m.group) for m in second], [(C, "grp_b")])
-        self.assertEqual(self.lists(), 1, "one list — the second group is within the interval")
+        self.assertEqual(self.lists(), 2, "one list per group — no change request within the interval")
         self.server.clear()
         self.assertEqual(kit.read(html_v1(), A).verdict, "ok")
         self.assertEqual(kit.read(html_v1(), C).verdict, "ok")
-        self.assertEqual(kit.read(html_v1(), B).verdict, "no_map", "the default group's map files were not loaded")
-        self.assertIn("map_not_loaded", [e.kind for e in self.events])
+        self.assertEqual(kit.read(html_v1(), B).verdict, "no_map", "the default group was not loaded")
+        self.assertNotIn("map_not_loaded", [e.kind for e in self.events], "a page not loaded has no line")
         self.assertEqual(kit.map("City")["meta"]["id"], self.c["meta"]["id"])
         self.assertEqual(self.calls(), [])
         self.assertEqual([m.group for m in kit.maps(group="default")], [DEFAULT_GROUP])
-        self.assertEqual(self.calls(), ["/v1/sdk/maps/batch"], "no list — only the default group's file")
+        self.assertEqual(self.calls(), ["/v1/sdk/sync", "/v1/sdk/maps/batch"], "the default group's list and file")
         self.assertEqual(kit.read(html_v1(), B).verdict, "ok")
 
 
@@ -120,14 +120,14 @@ class L04MapsAgain(Case):
 
     def test_L04_what_changed_only(self) -> None:
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="default")
         self.server.clear()
-        self.assertEqual(len(kit.maps()), 2)
+        self.assertEqual(len(kit.maps(group="default")), 2)
         self.assertEqual(self.calls(), [], "asked again within the interval")
         edited = self.server.edit(handle_of(B))
         fresh = self.server.put(C, body=map_v1(), alias="City")
         later(self, settings.SYNC_INTERVAL_SECONDS + 1)
-        lines = kit.maps()
+        lines = kit.maps(group="default")
         self.assertEqual(self.lists(), 1)
         self.assertEqual(sorted(self.server.batches()[-1]),
                          sorted([edited["meta"]["cause"]["job_id"], fresh["meta"]["cause"]["job_id"]]))
@@ -138,12 +138,12 @@ class L04MapsAgain(Case):
 class L05AnotherProcess(Case):
 
     def test_L05_the_same_folder(self) -> None:
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.server.clear()
-        self.assertEqual(len(self.kit().maps()), 2)
+        self.assertEqual(len(self.kit().maps(group="default")), 2)
         self.assertEqual(self.calls(), [], "the interval and the files are in the folder — nothing asked")
         later(self, settings.SYNC_INTERVAL_SECONDS + 1)
-        self.assertEqual(len(self.kit().maps()), 2)
+        self.assertEqual(len(self.kit().maps(group="default")), 2)
         self.assertEqual(self.calls(), ["/v1/sdk/sync"], "what changed — once, no files")
 
 
@@ -156,7 +156,7 @@ class L06WithoutMaps(Case):
         self.assertIsNone(kit.map(A))
         self.assertIsNone(kit.capture_script(A))
         self.assertEqual(self.calls(), [], "nothing loaded — and nothing asked")
-        kit.maps()
+        kit.maps(group="default")
         self.server.clear()
         self.assertEqual(kit.read(html_v1(), A).verdict, "ok")
         kit.read(html_v1(), B, map="Events")
@@ -168,7 +168,7 @@ class L06WithoutMaps(Case):
             with self.subTest(given):
                 kit = self.kit(cache=MemoryCache())
                 self.assertEqual(kit.read(html_v1(), "https://elsewhere.example/", map=given).verdict, "no_map")
-                kit.maps()
+                kit.maps(group="default")
                 self.server.clear()
                 self.assertEqual(kit.read(html_v1(), "https://elsewhere.example/", map=given).map_id,
                                  self.b["meta"]["id"])
@@ -180,7 +180,7 @@ class L07Stale(Case):
     def test_L07_a_page_that_stopped_fitting_asks_nothing(self) -> None:
         self.server.put(A, body=map_v2(), extracted_at="2026-10-01T00:00:00Z")      # a spare that fits v2
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="default")
         self.server.clear()
         page = kit.read(html_v2(), A)
         self.assertEqual(page.map_role, "spare")
@@ -192,14 +192,14 @@ class L08CacheFolder(Case):
     def test_L08_the_default_folder(self) -> None:
         home = os.path.join(self.tmp.name, "home", ".olssigo")
         with mock.patch.object(settings, "CACHE_DIR", home):
-            Olssigo(KEY, base_url=self.server.url).maps()
+            Olssigo(KEY, base_url=self.server.url).maps(group="default")
         self.assertTrue(any(n.endswith(".json") for _, _, names in os.walk(home) for n in names))
 
     def test_L08_a_folder_wins_and_memory_writes_nothing(self) -> None:
         home = os.path.join(self.tmp.name, "home", ".olssigo")
         with mock.patch.object(settings, "CACHE_DIR", home):
-            self.kit().maps()
-            self.kit(cache=MemoryCache()).maps()
+            self.kit().maps(group="default")
+            self.kit(cache=MemoryCache()).maps(group="default")
         self.assertTrue(self.files())
         self.assertFalse(os.path.exists(home))
 
@@ -209,16 +209,16 @@ class L08CacheFolder(Case):
             handle.write("x")
         kit = self.kit(cache=os.path.join(blocker, "cache"))
         with self.assertLogs("olssigo", "WARNING") as logs:
-            self.assertEqual(len(kit.maps()), 2)
+            self.assertEqual(len(kit.maps(group="default")), 2)
             self.assertEqual(kit.read(html_v1(), A).verdict, "ok")
-            kit.maps()
+            kit.maps(group="default")
         lines = [r.getMessage() for r in logs.records if "cache" in r.getMessage()]
         self.assertEqual(len(lines), 1, logs.output)
         self.assertIn("cache=", lines[0])
 
     @unittest.skipIf(sys.platform.startswith("win"), "no POSIX permissions")
     def test_L08_only_the_owner_reads(self) -> None:
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.assertEqual(stat.S_IMODE(os.stat(self.folder).st_mode), 0o700)
         for path in self.files():
             self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600, path)
@@ -246,12 +246,12 @@ class L09Retries(Case):
             with self.subTest(how):
                 transport, seen = self.flaky(settings.SERVER_RETRIES, how)
                 kit = self.kit(transport=transport, cache=MemoryCache())
-                self.assertEqual(len(kit.maps()), 2)
+                self.assertEqual(len(kit.maps(group="default")), 2)
                 self.assertGreater(seen["GET"], settings.SERVER_RETRIES)
 
     def test_L09_posts_are_sent_once(self) -> None:
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="default")
         transport, seen = self.flaky(99, "down")
         kit._wire._transport = transport
         result = kit.rebuild(captured(html_v2(), url=A))
@@ -260,11 +260,11 @@ class L09Retries(Case):
 
     def test_L09_no_answer_with_a_cache(self) -> None:
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="default")
         transport, _ = self.flaky(99, "down")
         kit._wire._transport = transport
         later(self, settings.SYNC_INTERVAL_SECONDS + 1)
-        self.assertEqual(len(kit.maps()), 2)
+        self.assertEqual(len(kit.maps(group="default")), 2)
         self.assertIn("cached_maps", [e.kind for e in self.events])
 
 
@@ -282,7 +282,7 @@ class L10Logs(Case):
             with self.subTest(level):
                 self.events.clear()
                 kit = self.kit(log_level=level, cache=MemoryCache(), spares=False)
-                kit.maps()
+                kit.maps(group="default")
                 with self.assertLogs("olssigo", "INFO") as logs:
                     kit.read(html_v2(), A)                                # stale (no spares tried)
                     kit.read(html_v2(), A, spares=True)                  # spare_used
@@ -294,7 +294,7 @@ class L10Logs(Case):
 
     def test_L10_off_is_silent(self) -> None:
         kit = self.kit(log_level=LogLevel.OFF)
-        kit.maps()
+        kit.maps(group="default")
         with self.assertNoLogs("olssigo", "DEBUG"):
             kit.read(html_v2(), A)
         self.assertIn("stale", [e.kind for e in self.events])
@@ -306,14 +306,14 @@ class L10Logs(Case):
                                  logger.setLevel(saved[2]), setattr(logger, "propagate", saved[3])))
         logger.handlers, root.handlers = [], []
         kit = self.kit(log_level=LogLevel.INFO)
-        kit.maps()
+        kit.maps(group="default")
         kit.read(html_v2(), A)
         kit.read(html_v2(), A)
         self.assertEqual(len(logger.handlers), 1, "one handler for a script without logging")
         logger.handlers = []
         root.handlers = [logging.NullHandler()]                            # the app set logging up
         other = self.kit(log_level=LogLevel.INFO, cache=MemoryCache())
-        other.maps()
+        other.maps(group="default")
         other.read(html_v2(), A)
         self.assertEqual(logger.handlers, [], "the SDK added a handler next to the app's")
 
@@ -323,7 +323,7 @@ class L11EventsSayThePage(Case):
     def test_L11_read_and_rebuild_events(self) -> None:
         self.server.rescan_builder = lambda body, current: map_v2()
         kit = self.kit(auto_replace=True)
-        kit.maps()
+        kit.maps(group="default")
         page_id = self.server.pages[handle_of(A)]["page_id"]
         kit.read(html_v2(), A, spares=False)
         result = kit.rebuild(captured(html_v2(), url=A))
@@ -344,18 +344,17 @@ class L11EventsSayThePage(Case):
 
 class L12UnmatchedPageOptions(Case):
 
-    def test_L12_once_after_the_drawer_was_loaded(self) -> None:
-        """`maps(group=…)` loads every page too, so a group call already warns."""
+    def test_L12_not_for_a_group(self) -> None:
+        """A group holds only some pages, so loading groups never warns — an alias may be in another one."""
         self.server.add_group("grp_a", "A")
         self.server.move(handle_of(A), "grp_a")
         kit = self.kit(pages=[PageOptions("Events"), PageOptions("Nowhere")])
         with self.assertLogs("olssigo", "WARNING") as logs:
             kit.maps(group="grp_a")
             later(self, settings.SYNC_INTERVAL_SECONDS + 1)
-            kit.maps()
-        self.assertEqual([m for m in logs.output if "PageOptions" in m],
-                         ["WARNING:olssigo:olssigo: PageOptions('Nowhere') matches no page — "
-                          "check the alias or Page ID"])
+            kit.maps(group="default")
+            logging.getLogger("olssigo").warning("end")
+        self.assertEqual([m for m in logs.output if "PageOptions" in m], [])
 
 
 class L13Docs(unittest.TestCase):

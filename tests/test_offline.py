@@ -84,7 +84,7 @@ class KT01LoadedKit(Case):
         self.server.put(URL, body=map_v2(), extracted_at="2026-11-01T00:00:00Z")      # a spare for the v2 layout
         current = self.server.put(URL, body=map_v1(), extracted_at="2026-11-02T00:00:00Z")
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="default")
         kit._wire._transport = boom
         self.assertEqual(kit.read(html_v1(), URL).verdict, "ok")
         spare = kit.read(html_v2(), URL)
@@ -105,7 +105,7 @@ class KT02CacheFolder(Case):
 
     def test_KT02_another_process_reads_the_folder(self) -> None:
         current = self.server.put(URL, body=map_v1())
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.server.clear()
         other = self.kit()                                    # never called maps()
         other._wire._transport = boom
@@ -118,17 +118,14 @@ class KT02CacheFolder(Case):
         self.assertEqual((page.verdict, [e.kind for e in page.events]), ("no_map", []), "not even listed")
         self.assertEqual(self.paths(), [])
 
-    def test_KT02_listed_but_not_loaded(self) -> None:
+    def test_KT02_a_group_not_loaded(self) -> None:
         self.groups()
         self.kit().maps(group="grp_a")
         self.server.clear()
         other = self.kit()
+        self.assertEqual(other.read(html_v1(), URL).verdict, "ok", "grp_a from the folder")
         page = other.read(html_v1(), CITY)
-        self.assertEqual(page.verdict, "no_map")
-        (event,) = page.events
-        self.assertEqual((event.kind, event.data["group_id"]), ("map_not_loaded", "grp_b"))
-        self.assertIn("maps()", event.reasons[0])
-        self.assertEqual(page.reasons, list(event.reasons))
+        self.assertEqual((page.verdict, [e.kind for e in page.events]), ("no_map", []), "grp_b has no line")
         self.assertEqual(self.paths(), [])
 
 
@@ -141,10 +138,9 @@ class KT03OneGroup(Case):
         jobs = lambda *urls: sorted(b["meta"]["cause"]["job_id"] for u in urls for b in made[u])  # noqa: E731
         self.assertEqual([sorted(b) for b in self.server.batches()], [jobs(URL, URL2)], "grp_a's current and spares")
         self.assertEqual(kit.read(html_v1(), CITY).verdict, "no_map")
-        self.assertIn("map_not_loaded", self.kinds())
         self.server.clear()
         kit.maps(group="grp_b")
-        self.assertEqual(self.paths(), ["/v1/sdk/maps/batch"], "no sync within the interval")
+        self.assertEqual(self.paths(), ["/v1/sdk/sync", "/v1/sdk/maps/batch"], "grp_b's list, then its files")
         self.assertEqual([sorted(b) for b in self.server.batches()], [jobs(CITY)])
         self.assertEqual(kit.read(html_v1(), CITY).verdict, "ok")
 
@@ -153,15 +149,15 @@ class KT04Interval(Case):
 
     def test_KT04_within_the_interval_nothing_is_asked(self) -> None:
         self.server.put(URL, body=map_v1())
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.server.clear()
-        self.kit().maps()                                     # another process on the same folder
+        self.kit().maps(group="default")                                     # another process on the same folder
         kit = self.kit()
-        kit.maps()
-        kit.maps()
+        kit.maps(group="default")
+        kit.maps(group="default")
         self.assertEqual(self.paths(), [])
         later(self, settings.SYNC_INTERVAL_SECONDS + 1)
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.assertEqual(self.paths(), ["/v1/sdk/sync"])
 
 
@@ -170,26 +166,26 @@ class KT05ServerInterval(Case):
     def test_KT05_the_servers_interval(self) -> None:
         self.server.put(URL, body=map_v1())
         self.server.sync_after = 900
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.server.clear()
         later(self, 600)
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.assertEqual(self.paths(), [], "900 seconds from the server — not 300")
         later(self, 901)
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.assertEqual(self.paths(), ["/v1/sdk/sync"])
 
     def test_KT05_without_it_the_settings(self) -> None:
         self.server.put(URL, body=map_v1())
         self.server.sync_after = None
         with mock.patch.object(settings, "SYNC_INTERVAL_SECONDS", 50.0):
-            self.kit().maps()
+            self.kit().maps(group="default")
             self.server.clear()
             later(self, 40)
-            self.kit().maps()
+            self.kit().maps(group="default")
             self.assertEqual(self.paths(), [])
             later(self, 51)
-            self.kit().maps()
+            self.kit().maps(group="default")
         self.assertEqual(self.paths(), ["/v1/sdk/sync"])
 
 
@@ -197,21 +193,21 @@ class KT06TooManyRequests(Case):
 
     def test_KT06_at_the_start_with_a_kit(self) -> None:
         current = self.server.put(URL, body=map_v1())
-        self.kit().maps()
+        self.kit().maps(group="default")
         later(self, settings.SYNC_INTERVAL_SECONDS + 1)
         self.server.fail(429, path="/v1/sdk/sync", exact=True, headers={"Retry-After": "45"})
         kit = self.kit()
-        lines = kit.maps()
+        lines = kit.maps(group="default")
         self.assertEqual([m.map_id for m in lines], [current["meta"]["id"]], "the kit already loaded")
         (event,) = [e for e in lines.events if e.kind == "throttled"]
         self.assertEqual(event.data["retry_after"], 45.0)
         self.sleep.assert_not_called()
         self.server.clear()
         later(self, settings.SYNC_INTERVAL_SECONDS + 30)
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.assertEqual(self.paths(), [], "Retry-After is kept in the folder")
         later(self, settings.SYNC_INTERVAL_SECONDS + 47)
-        self.kit().maps()
+        self.kit().maps(group="default")
         self.assertEqual(self.paths(), ["/v1/sdk/sync"])
 
     def test_KT06_in_the_middle_it_waits(self) -> None:
@@ -226,7 +222,7 @@ class KT06TooManyRequests(Case):
                     return 429, {"Retry-After": "7"}, {"code": "rate_limited"}
             return original(path, query, headers, **kw)
         self.server.answer = answer  # type: ignore[method-assign]
-        self.assertEqual({m.map_id for m in self.kit().maps()}, made)
+        self.assertEqual({m.map_id for m in self.kit().maps(group="default")}, made)
         self.assertIn(mock.call(7.0), self.sleep.call_args_list)
         self.assertEqual(asked[1], asked[2], "the same page again")
 
@@ -234,7 +230,7 @@ class KT06TooManyRequests(Case):
         self.server.put(URL, body=map_v1())
         self.server.fail(429, path="/v1/sdk/sync", exact=True, headers={"Retry-After": "86400"})
         with self.assertRaises(errors.ServerUnavailable):
-            self.kit().maps()
+            self.kit().maps(group="default")
         self.sleep.assert_not_called()
 
 
@@ -243,10 +239,10 @@ class KT07Refreshed(Case):
     def test_KT07_a_new_current_map(self) -> None:
         old = self.server.put(URL, body=map_v1(), extracted_at="2026-11-01T00:00:00Z")
         kit = self.kit()
-        self.assertEqual([e.kind for e in kit.maps().events], [])
+        self.assertEqual([e.kind for e in kit.maps(group="default").events], [])
         newer = self.server.put(URL, body=map_v2(), extracted_at="2026-11-05T00:00:00Z")
         later(self, settings.SYNC_INTERVAL_SECONDS + 1)
-        (event,) = kit.maps().events
+        (event,) = kit.maps(group="default").events
         self.assertEqual((event.kind, event.data), ("map_refreshed", {"previous_map_id": old["meta"]["id"],
                                                                       "map_id": newer["meta"]["id"]}))
         self.assertEqual(event.page_id, self.server.pages[handle_of(URL)]["page_id"])
@@ -263,7 +259,7 @@ class KT08Batches(Case):
         self.server.drop_file(bodies[0]["meta"]["cause"]["job_id"])    # gone between the list and the batch
         edited = self.server.edit_silently("a.example/p1")             # edited — the list does not know yet
         with mock.patch.object(settings, "BATCH_MAPS_MAX", 2):
-            lines = self.kit().maps()
+            lines = self.kit().maps(group="default")
         self.assertEqual([len(b) for b in self.server.batches()], [2, 2, 2],
                          "two asked, one carried — the rest goes first in the next request")
         self.assertEqual(self.server.batches()[1][0], self.server.batches()[0][1])
@@ -281,13 +277,13 @@ class KT09Cleanup(Case):
         spare = self.server.put(URL, body=map_v2(), extracted_at="2026-11-01T00:00:00Z")
         first = self.server.put(URL, body=map_v1(), extracted_at="2026-11-02T00:00:00Z")
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="default")
         edited = self.server.edit(URL[len("https://"):])
         later(self, settings.SYNC_INTERVAL_SECONDS + 1)
-        kit.maps()
+        kit.maps(group="default")
         self.assertIn(first["meta"]["id"], self.files(), "written less than CACHE_KEEP_SECONDS ago — kept")
         later(self, settings.CACHE_KEEP_SECONDS + 2 * settings.SYNC_INTERVAL_SECONDS)
-        kit.maps()
+        kit.maps(group="default")
         self.assertEqual(self.files(), sorted([spare["meta"]["id"], edited["meta"]["id"]]),
                          "the old file went; the current and the spare stay")
 
@@ -295,11 +291,11 @@ class KT09Cleanup(Case):
         store = _ThreeMethods()
         self.server.put(URL, body=map_v1())
         kit = self.kit(cache=store)
-        kit.maps()
+        kit.maps(group="default")
         old = kit.map(URL)["meta"]["id"]
         self.server.edit(URL[len("https://"):])
         later(self, settings.SYNC_INTERVAL_SECONDS + settings.CACHE_KEEP_SECONDS + 1)
-        kit.maps()
+        kit.maps(group="default")
         self.assertIn(("delete", f"maps/{old}"), store.calls)
         self.assertNotIn(f"maps/{old}", store.data)
 
@@ -359,7 +355,7 @@ class KT11Concurrency(Case):
     def test_KT11_threads_read_while_maps_swaps(self) -> None:
         self.server.put(URL, body=map_v1())
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="default")
         ids = {kit.map(URL)["meta"]["id"]}
         stop, seen, failed = threading.Event(), [], []
 
@@ -377,7 +373,7 @@ class KT11Concurrency(Case):
             for round_ in range(5):
                 ids.add(self.server.edit(URL[len("https://"):])["meta"]["id"])
                 later(self, (round_ + 1) * (settings.SYNC_INTERVAL_SECONDS + 1))
-                kit.maps()
+                kit.maps(group="default")
         finally:
             stop.set()
             for t in threads:
@@ -392,7 +388,7 @@ class KT11Concurrency(Case):
         for url in urls:
             self.server.put(url, body=map_v1())
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="default")
         self.server.clear()
 
         async def everything():
@@ -414,7 +410,7 @@ class KT12Processes(Case):
         for cache in ({"cache": self.folder}, {"cache": MemoryCache()}):
             with self.subTest(cache=type(cache.get("cache")).__name__):
                 kit = Olssigo(KEY, base_url=self.server.url, **cache)
-                kit.maps()
+                kit.maps(group="default")
                 self.server.clear()
                 with concurrent.futures.ProcessPoolExecutor(max_workers=2) as pool:
                     pages = list(pool.map(_read_there, [kit] * 4, [html_v1()] * 4, [URL] * 4))
@@ -424,7 +420,7 @@ class KT12Processes(Case):
     def test_KT12_the_results_pass_too(self) -> None:
         self.server.put(URL, body=map_v1(), alias="Notices")
         kit = Olssigo(KEY, base_url=self.server.url, cache=self.folder)
-        lines = kit.maps()
+        lines = kit.maps(group="default")
         page = kit.read(html_v1(), URL)
         for value in (page, lines, lines[0]):
             with self.subTest(type(value).__name__):
@@ -446,7 +442,7 @@ class KT13AdoptRevert(Case):
         human = self.server.put(URL, body=map_v1(), extracted_at="2026-11-01T00:00:00Z")
         self.server.rescan_builder = lambda body, current: map_v2()
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="default")
         ready = kit.rebuild(captured(html_v2()))
         self.assertEqual(ready.status, "ready")
         adopted = kit.adopt(ready)

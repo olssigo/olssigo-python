@@ -7,6 +7,11 @@ Scan a new page in the extension into the group, and this script collects it fro
 The loop, the fetching and the storing stay yours. `PAGES` holds the few pages that need another setting — by the
 page's alias (or its Page ID), never by an address; the SDK applies them by itself to that page's reads and
 rebuilds. Every other page takes the defaults given to `Olssigo(...)`.
+
+It stores the rows of the units that read, also on a page that is stale because of one broken unit. A rebuild fixes
+only the units that do not read. One still `pending` needs nothing: the next run's `rebuild()` picks it up (for three
+days — a script run less often gives `wait`). A rebuilt map that is not adopted comes back the same way, then the page
+is rebuilt, and charged, again: this script adopts what is `ready`.
 """
 
 from __future__ import annotations
@@ -17,10 +22,10 @@ import sys
 
 import requests
 
-from olssigo import AutoReplace, Olssigo, PageOptions, RebuildStatus, Verdict
+from olssigo import AdviceKind, AutoReplace, Olssigo, PageOptions, RebuildStatus
 
 API_KEY = "olg_..."
-GROUP = "grp_city"                       # a group id from the console — or None for every map
+GROUP = "grp_city"                       # a group id from the console, or "default"
 #: The pages with their own settings. `extra` is yours — this script reads `pages` from it.
 PAGES = [
     PageOptions("Notices", spares=False, auto_replace=AutoReplace.ALWAYS, extra={"pages": 1}),
@@ -59,22 +64,21 @@ def collect(olssigo, m, rebuild_with=None):
     name = m.alias or m.page_id
     html = requests.get(m.url, timeout=30).text
     page = olssigo.read(html, m.url, map=m)                       # this page's map, this page's PageOptions
-    if page.ok:
-        for row in page.records():
-            upsert(page.page_id, row)
-    elif page.verdict == Verdict.STALE and rebuild_with is not None:
+    for row in page.records():                                    # the units that read (ok · degraded)
+        upsert(page.page_id, row)
+    if page.advice and page.advice[0].kind == AdviceKind.RESCAN and rebuild_with is not None:   # stale
         result = olssigo.rebuild(rebuild_with(m.url), map=m)      # a browser tab on the page
-        if result.status == RebuildStatus.PENDING:
-            log(name, "rebuild pending — keep", result.ticket)
-        else:
-            log(name, "rebuild", result.status, result.reason or "")
-    else:
+        if result.status == RebuildStatus.READY:                  # not adopted, it comes back, then is rebuilt again
+            result = olssigo.adopt(result)
+        # `pending`: nothing to keep — the next run's rebuild() picks it up.
+        log(name, "rebuild", result.status, result.reason or "", result.key_changes or "", result.left_out or "")
+    elif not page.ok:
         log(name, page.verdict, page.reasons)
     return page
 
 
 def make():
-    return Olssigo(api_key=API_KEY, pages=PAGES)
+    return Olssigo(api_key=API_KEY, pages=PAGES)    # wait 0: a rebuild comes back `pending`, the next run picks it up
 
 
 def run(olssigo, rebuild_with=None):

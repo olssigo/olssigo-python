@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from enum import Enum
 
-__all__ = ["Verdict", "EventKind", "RebuildStatus", "RebuildReason", "AutoReplace", "MapRole", "RobotsState",
-           "PagerKind", "LogLevel", "FetchMode", "UnitKind", "AdviceKind"]
+__all__ = ["Verdict", "EventKind", "RebuildStatus", "RebuildReason", "RebuildUnit", "LeftOutReason", "AutoReplace",
+           "MapRole", "RobotsState", "PagerKind", "LogLevel", "FetchMode", "UnitKind", "AdviceKind", "ReasonKind"]
 
 
 class _Text(str, Enum):
@@ -56,6 +56,8 @@ class EventKind(_Text):
     MAP_REPLACED = "map_replaced"
     RESCAN_REJECTED = "rescan_rejected"
     RESCAN_SKIPPED = "rescan_skipped"
+    RESCAN_LEFT_OUT = "rescan_left_out"
+    RESCAN_RESUMED = "rescan_resumed"
     RESCAN_FAILED = "rescan_failed"
     MAP_REVERTED = "map_reverted"
     VIEWPORT_MISMATCH = "viewport_mismatch"
@@ -83,11 +85,15 @@ class RebuildReason(_Text):
     CANDIDATE_CHANGED = "candidate_changed"  # the map was edited between the check and the adopt, twice
     SDK_TOO_OLD = "sdk_too_old"              # the map is a newer version than this SDK reads — upgrade (also skipped)
     # skipped: not submitted (or not adopted, not reverted)
+    NOT_BROKEN = "not_broken"                # every unit reads the captured page — nothing to rebuild (even with force)
+    ALREADY_TRIED = "already_tried"          # every unit that does not read was tried lately (`unrepaired_at`) — see
+                                             # `result.retry_at`; force=True submits anyway
+    BLOCKED = "blocked"                      # the captured page is a block screen (bot protection, sign-in …)
+    MAP_CHANGED = "map_changed"              # the server's map of the page changed since maps() — call maps() again
     NO_MAP = "no_map"                        # no map covers the address
     STATUS = "status"                        # the captured page did not answer 200
     OTHER_PAGE = "other_page"                # the captured page is not the map's page
-    INTERVAL = "interval"                    # this map was submitted moments ago (settings.RESCAN_MIN_SECONDS)
-    LIMIT = "limit"                          # the server's daily limit for the page
+    INTERVAL = "interval"                    # rebuilt within `rebuild_every` (`m.last_rebuild`) — see `result.retry_at`
     SAME_PAGE = "same_page"                  # the server rebuilt this same screen lately and it was not adopted
     TOO_MANY_NODES = "too_many_nodes"        # the captured page has more nodes than the model takes
     RESCANS_OFF = "rescans_off"              # "Allow the SDK to rebuild maps" is off for the account
@@ -98,6 +104,19 @@ class RebuildReason(_Text):
     # failed: the server could not rebuild it
     FAILED = "failed"                        # the server's rebuild failed
     EXPIRED = "expired"                      # the server no longer has the rebuild (asked too late)
+
+
+class RebuildUnit(_Text):
+    """`result.units[key]`: what a rebuild that fixed only the units that did not read did with each unit."""
+    KEPT = "kept"                            # it read the page — the map's unit as it was
+    REPAIRED = "repaired"                    # it did not read; the rebuild found it again
+    UNREPAIRED = "unrepaired"                # it did not read and the rebuild could not fix it — marked `unrepaired_at`
+
+
+class LeftOutReason(_Text):
+    """`result.left_out[key]`: why the check left a unit's fix out (it stays `unrepaired`)."""
+    NOT_READ = "not_read"                    # the fixed unit still does not read the captured page
+    KEYS_LOST = "keys_lost"                  # auto_replace=SAME_KEYS and the fix drops a field key
 
 
 class AutoReplace(_Text):
@@ -149,6 +168,36 @@ class LogLevel(_Text):
     OFF = "off"
 
 
+class ReasonKind(_Text):
+    """`unit.reason_kinds` · `page.reason_kinds`: why a unit is not `ok`, one kind per reason sentence
+    (`unit.reasons`), for code — compare these, not the sentences. Reasons of a whole-page verdict (`gone` ·
+    `unavailable` · `moved` · `needs_browser` · `no_map`) have no kind: the verdict says it."""
+    # stale
+    NO_LISTS = "no_lists"                          # no lists matched
+    NO_RECORDS = "no_records"                      # no records matched
+    RECORD_NOT_FOUND = "record_not_found"          # a single record: not found
+    RECORD_MATCHED_MANY = "record_matched_many"    # a single record: matched N
+    EVERY_FIELD_EMPTY = "every_field_empty"        # every field empty
+    FIELDS_EMPTY = "fields_empty"                  # N of M fields empty
+    STRUCTURE_CHANGED = "structure_changed"        # the rows' shape changed and there are fewer
+    # degraded
+    FEWER_RECORDS = "fewer_records"                # records A -> B
+    MORE_RECORDS = "more_records"                  # more records A -> B
+    FIELD_MISS = "field_miss"                      # field K miss …
+    FIELD_SHAPE = "field_shape"                    # field K shape changed
+    FIELD_SAME = "field_same"                      # field K same in all rows
+    TEXT_CHANGED = "text_changed"                  # header · label · heading · action K changed
+    RENDERING_CHANGED = "rendering_changed"        # rendering changed
+    PAGER_GONE = "pager_gone"                      # pager gone
+    # blocked
+    ROBOTS = "robots"                              # robots.txt now disallows
+    SIGN_IN = "sign_in"                            # sign-in now required
+    BOT_PROTECTION = "bot_protection"              # bot protection appeared
+    HTTP_STATUS = "http_status"                    # http 403 · 429 · 503
+    PAGE_SHRANK = "page_shrank"                    # page elements X -> Y
+    PAGE_SMALLER_THAN_RECORDS = "page_smaller_than_records"   # page elements Y < records N
+
+
 class AdviceKind(_Text):
     """`advice.kind`: what to try next after a read (`page.advice`, cheapest first — see the README's "What to try")."""
     WAIT = "wait"
@@ -164,5 +213,4 @@ class AdviceKind(_Text):
     STOP = "stop"
     SCAN = "scan"
     CHOOSE_MAP = "choose_map"
-    LOAD_GROUP = "load_group"
     UPGRADE = "upgrade"

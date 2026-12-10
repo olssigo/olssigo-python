@@ -52,7 +52,7 @@ class ThroughTheKit(unittest.TestCase):
         self.server.put(URL, body=self.map)
         self.kit = gathered(Olssigo(KEY, base_url=self.server.url, cache=__import__("olssigo").MemoryCache()),
                             self.events)
-        self.kit.maps()
+        self.kit.maps(group="default")
         self.server.clear()
 
     def kinds(self, page) -> list:

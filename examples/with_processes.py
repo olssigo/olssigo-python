@@ -16,7 +16,7 @@ from concurrent.futures import ProcessPoolExecutor
 from olssigo import Olssigo
 
 API_KEY = "olg_..."
-GROUP = None                             # a group id from the console — or None for every map
+GROUP = "grp_city"                       # a group id from the console, or "default" — maps() loads only that group
 
 worker = None                            # this worker's Olssigo
 

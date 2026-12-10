@@ -67,7 +67,7 @@ class Tab:
 
 def fake_modules(pages: Dict[str, str], tab: Tab) -> Dict[str, Any]:
     requests = types.ModuleType("requests")
-    requests.get = lambda url, timeout=None: Response(url, pages.get(url, "<html></html>"))   # type: ignore[attr-defined]
+    requests.get = lambda url, timeout=None: Response(url, pages.get(url, "<html></html>"))  # type: ignore[attr-defined]
     scrapy = types.ModuleType("scrapy")
 
     class Spider:
@@ -217,9 +217,83 @@ class Examples(WithServer):
                          "the page's PageOptions set auto_replace=ALWAYS for that page")
         self.assertEqual(list(tabs), ["https://board.example/notice"])
 
+    def test_with_maps_adopts_what_is_ready(self) -> None:
+        """Without the page's `auto_replace=ALWAYS`, a rebuilt map is `ready` — the example adopts it, so the page is
+        not left stale (and rebuilt, and charged, again)."""
+        from olssigo import RebuildStatus
+        mod = self.example("with_maps")
+        self.server.put("https://board.example/notice", body=map_v1(), group="grp_city", alias="Notices")
+        pages = {URL: html_v1(), "https://board.example/notice": html_v2()}
+        sys.modules["requests"].get = lambda url, timeout=None: Response(url, pages[url])   # type: ignore[attr-defined]
+
+        def tab_on(url):
+            tab = Tab(html_v2())
+            tab.goto(url)
+            return tab
+        with mock.patch.object(mod, "upsert", lambda key, row: None), \
+                mock.patch.object(mod, "log", lambda *a: self.logged.append(a)):
+            mod.run(self.kit(), rebuild_with=tab_on)                  # no PageOptions: auto_replace NEVER
+        (rebuilt,) = [a for a in self.logged if a[1] == "rebuild"]
+        self.assertEqual(rebuilt[2], RebuildStatus.REPLACED, "ready, then adopted")
+        self.assertEqual(len(self.server.adopted()), 1)
+
+    def test_with_maps_picks_up_a_pending_rebuild_next_run(self) -> None:
+        """With `wait` at 0 (the default) a rebuild the server has not finished is `pending`, and the example keeps no
+        ticket: the next run's `rebuild()` picks it up and adopts it — one submit, one charge."""
+        from olssigo import RebuildStatus
+        mod = self.example("with_maps")
+        self.server.rescan_builder = None                             # the server has not finished it
+        self.server.put("https://board.example/notice", body=map_v1(), group="grp_city", alias="Notices")
+        pages = {URL: html_v1(), "https://board.example/notice": html_v2()}
+        sys.modules["requests"].get = lambda url, timeout=None: Response(url, pages[url])   # type: ignore[attr-defined]
+
+        def tab_on(url):
+            tab = Tab(html_v2())
+            tab.goto(url)
+            return tab
+        first = mod.make()
+        self.assertEqual(first.wait, 0.0, "wait is 0 by default")
+        with mock.patch.object(mod, "upsert", lambda key, row: None), \
+                mock.patch.object(mod, "log", lambda *a: self.logged.append(a)):
+            mod.run(first, rebuild_with=tab_on)
+        (pending,) = [a for a in self.logged if a[1] == "rebuild"]
+        self.assertEqual(pending[2], RebuildStatus.PENDING)
+        (rid,) = [r["id"] for r in self.server.rescans.values()]
+        self.server.finish_rescan(rid, map_v2())
+        self.logged.clear()
+        with mock.patch.object(mod, "upsert", lambda key, row: None), \
+                mock.patch.object(mod, "log", lambda *a: self.logged.append(a)):
+            mod.run(mod.make(), rebuild_with=tab_on)                  # the next run — a new client, the same cache
+        (later,) = [a for a in self.logged if a[1] == "rebuild"]
+        self.assertEqual(later[2], RebuildStatus.REPLACED, "picked up, ready, adopted")
+        self.assertEqual(len(self.server.rescan_bodies), 1, "submitted once")
+        self.assertEqual(len(self.server.adopted()), 1)
+
+    def test_keep_by_condition_reads_a_marked_unit(self) -> None:
+        """A unit a rebuild could not fix (`unrepaired_at`) is still chosen and read: the mark stays after its part
+        comes back, so leaving it out would lose its rows for good. Here the part is back — its rows are saved."""
+        from olssigo import Verdict
+        mod = self.example("keep_by_condition")
+        m = map_v1()
+        m["extract"]["lists"][0]["sets"][0]["fields"][0]["role"] = "title"
+        m["meta"]["baseline"]["units"]["set_0"]["record_count"] = 6
+        m["meta"]["baseline"]["units"]["set_0"]["unrepaired_at"] = "2026-12-01T00:00:00.000Z"
+        self.server.put(URL, body=m, extracted_at="2026-11-02T00:00:00Z", group="grp_city")
+        sys.modules["requests"].get = lambda url, timeout=None: Response(url, html_v1(rows=6))   # type: ignore[attr-defined]
+        kit = self.kit()
+        (line,) = [x for x in kit.maps(group="grp_city") if x.url == URL]
+        self.assertEqual([u.list_key for u in mod.chosen(kit, line)], ["job_7f3a.list_0"], "marked, still chosen")
+        saved: List[Any] = []
+        with mock.patch.object(mod, "save", lambda page_id, rows: saved.extend(rows)), \
+                mock.patch.object(mod, "log", lambda *a: None):
+            self.assertEqual(mod.collect(kit, line), Verdict.OK)
+        self.assertEqual(len(saved), 6, "the part is back: its rows are saved")
+        self.assertIsNotNone(kit.read(html_v1(rows=6), map=line).units[0].unrepaired_at, "the mark stays")
+
     def test_keep_by_condition(self) -> None:
-        """A list with a title and six rows is kept and saved; a page whose only list has three rows keeps nothing,
-        so it is told to be rescanned. The schema gives the same choice before reading."""
+        """A list with a title and six rows at the scan is chosen, read alone and saved; a page whose only list had
+        three rows is not read at all. The schema gives the same choice for the tables. A list chosen at the scan that
+        holds too few rows this time keeps nothing, so the page is told to be rescanned."""
         from olssigo import Verdict
         mod = self.example("keep_by_condition")
 
@@ -229,24 +303,32 @@ class Examples(WithServer):
             m["meta"]["baseline"]["units"]["set_0"]["record_count"] = record_count
             return m
         notice = "https://board.example/notice"
-        self.server.put(URL, body=titled(6), extracted_at="2026-11-02T00:00:00Z")
-        self.server.put(notice, body=titled(3), alias="Notices")
+        self.server.put(URL, body=titled(6), extracted_at="2026-11-02T00:00:00Z", group="grp_city")
+        self.server.put(notice, body=titled(3), alias="Notices", group="grp_city")
         pages = {URL: html_v1(rows=6), notice: html_v1()}
         sys.modules["requests"].get = lambda url, timeout=None: Response(url, pages[url])   # type: ignore[attr-defined]
         saved: List[Any] = []
         kit = self.kit()
         with mock.patch.object(mod, "save", lambda page_id, rows: saved.extend(rows)), \
-                mock.patch.object(mod, "log", lambda *a: self.logged.append(a)):
-            verdicts = dict(zip([m.url for m in kit.maps()], mod.run(kit), strict=True))
-        self.assertEqual(verdicts, {URL: Verdict.OK, notice: Verdict.STALE})
+                mock.patch.object(mod, "log", lambda *a: self.logged.append(a)), \
+                mock.patch.object(kit, "read", wraps=kit.read) as read:
+            verdicts = dict(zip([m.url for m in kit.maps(group="grp_city")], mod.run(kit), strict=True))
+        self.assertEqual(verdicts, {URL: Verdict.OK, notice: None})
         self.assertEqual(len(saved), 6)
         self.assertEqual([a[0] for a in self.logged], ["Notices"])
+        (call,) = read.call_args_list
+        self.assertEqual([u.list_key for u in call.kwargs["units"]], ["job_7f3a.list_0"], "read with units=")
         page_id = self.server.pages[handle_of(URL)]["page_id"]
         self.assertEqual(mod.tables(kit), [(page_id, "job_7f3a.list_0", ["text", "text_2"])])
+        pages[URL] = html_v1(rows=3)                                          # fewer rows this time
+        line = next(m for m in kit.maps(group="grp_city") if m.url == URL)
+        with mock.patch.object(mod, "save", lambda page_id, rows: None), \
+                mock.patch.object(mod, "log", lambda *a: None):
+            self.assertEqual(mod.collect(kit, line), Verdict.STALE, "chosen at the scan, too few rows this time")
 
     def test_keep_by_condition_and_the_place(self) -> None:
-        """Where the map knows the list was narrow at the scan (a fifth of the page's width), it is not kept — the page
-        then keeps nothing; a list half the page wide or more is kept as before."""
+        """Where the map knows the list was narrow at the scan (a fifth of the page's width), it is not chosen — the
+        page is not read; a list half the page wide or more is read and kept as before."""
         from olssigo import Verdict
         mod = self.example("keep_by_condition")
 
@@ -256,10 +338,11 @@ class Examples(WithServer):
             m["meta"]["baseline"]["units"]["set_0"].update(record_count=6, place={
                 "x": 0, "y": 100, "w": width, "h": 300, "page_w": 1000, "page_h": 2000})
             return m
-        sys.modules["requests"].get = lambda url, timeout=None: Response(url, html_v1(rows=6))   # type: ignore[attr-defined]
-        for width, verdict, tables in ((200, Verdict.STALE, 0), (500, Verdict.OK, 1)):
+        sys.modules["requests"].get = lambda url, timeout=None: Response(url, html_v1(rows=6))  # type: ignore[attr-defined]
+        for width, verdict, tables in ((200, None, 0), (500, Verdict.OK, 1)):
             with self.subTest(width=width):
-                self.server.put(URL, body=titled(width), extracted_at=f"2026-11-0{2 + width // 500}T00:00:00Z")
+                self.server.put(URL, body=titled(width), extracted_at=f"2026-11-0{2 + width // 500}T00:00:00Z",
+                                group="grp_city")
                 kit = self.kit(cache=MemoryCache())
                 with mock.patch.object(mod, "save", lambda page_id, rows: None), \
                         mock.patch.object(mod, "log", lambda *a: None):
@@ -273,12 +356,12 @@ class Examples(WithServer):
         browser = map_v1()
         browser["page"]["units"]["set_0"]["in_raw_html"] = False
         browser["page"].setdefault("permission", {})["robots"] = {"state": "allowed", "crawl_delay": 5}
-        self.server.put("https://board.example/js", body=browser)
+        self.server.put("https://board.example/js", body=browser, group="grp_city")
         closed = map_v1()
         closed["page"].setdefault("permission", {})["robots"] = {"state": "disallowed"}
-        self.server.put("https://board.example/closed", body=closed)
+        self.server.put("https://board.example/closed", body=closed, group="grp_city")
         kit = Olssigo(PLACEHOLDER_KEY, cache=MemoryCache())
-        lines = {line.url: line for line in kit.maps()}
+        lines = {line.url: line for line in kit.maps(group="grp_city")}
         waits: List[float] = []
         self.assertEqual(mod.fetch(kit, lines[URL], sleep=waits.append), html_v1(), "plain HTTP when not browser")
         tab = Tab("<html>rendered</html>")
@@ -307,9 +390,9 @@ class Examples(WithServer):
         sized = map_v1()
         sized["page"]["fetch"]["raw_elements"] = 2000                  # the map knows the page's size
         sized["page"].setdefault("permission", {})["robots"] = {"state": "allowed", "crawl_delay": 5}
-        self.server.put("https://board.example/sized", body=sized)
+        self.server.put("https://board.example/sized", body=sized, group="grp_city")
         kit = Olssigo(PLACEHOLDER_KEY, cache=MemoryCache())
-        line = {ln.url: ln for ln in kit.maps()}["https://board.example/sized"]
+        line = {ln.url: ln for ln in kit.maps(group="grp_city")}["https://board.example/sized"]
         screen = ('<html><body><h1>Access is temporarily limited</h1><form><input name="a"><input name="b"></form>'
                   '</body></html>')
         sys.modules["requests"].get = lambda url, timeout=None: Response(url, screen)  # type: ignore[attr-defined]
@@ -327,7 +410,7 @@ class Examples(WithServer):
         mod = self.example("with_asyncio")
         browser = map_v1()
         browser["page"]["units"]["set_0"]["in_raw_html"] = False
-        self.server.put("https://board.example/js", body=browser)
+        self.server.put("https://board.example/js", body=browser, group="grp_city")
         with mock.patch.object(mod, "save", lambda m, rows: self.saved.extend(rows)), \
                 mock.patch.object(mod, "log", lambda *a: self.logged.append(a)):
             pages = asyncio.run(mod.scrape(self.kit()))
@@ -339,7 +422,7 @@ class Examples(WithServer):
         mod = self.example("with_asyncio")
         closed = map_v1()
         closed["page"].setdefault("permission", {})["robots"] = {"state": "disallowed"}
-        self.server.put("https://board.example/closed", body=closed)
+        self.server.put("https://board.example/closed", body=closed, group="grp_city")
         asked: List[str] = []
         real = sys.modules["httpx"].AsyncClient.get
 
@@ -357,7 +440,7 @@ class Examples(WithServer):
     def test_with_processes(self) -> None:
         mod = self.example("with_processes")
         kit = self.kit()
-        kit.maps()
+        kit.maps(group="grp_city")
         self.server.clear()
         done = mod.read_all(kit, {URL: html_v1(), URL + "?p=2": html_v1()}, workers=2)
         self.assertEqual([(url, verdict, len(rows)) for url, verdict, rows in done],
@@ -384,7 +467,7 @@ class Examples(WithServer):
         page_id = self.server.pages[handle_of(URL)]["page_id"]
         with mock.patch.object(mod, "send_alert", alerts.append):
             olssigo = mod.make()
-            olssigo.maps()
+            olssigo.maps(group="grp_city")
             page = olssigo.read(html_v2(), url=URL)
         self.assertEqual(page.verdict, "stale")
         self.assertTrue(any("stale" in a and page_id in a for a in alerts), "the logger's line names the page")
@@ -457,10 +540,10 @@ class Readme(WithServer):
         self.assertTrue(all(m.group == "grp_city" for m in ns["pages"]), "maps(group=…) kept that group")
 
     def test_the_first_block_is_the_kit(self) -> None:
-        """The first block is the user's loop over `maps()`, each page read with its own map."""
+        """The first block is the user's loop over a group's `maps()`, each page read with its own map."""
         first = readme_blocks()[0]
-        self.assertIn("for m in olssigo.maps():", first)
-        self.assertIn("olssigo.read(html, m.url, map=m)", first)
+        self.assertIn('for m in olssigo.maps(group="grp_city"):', first)
+        self.assertIn("olssigo.read(html, map=m)", first)
         self.assertIn("page.records()", first)
 
 

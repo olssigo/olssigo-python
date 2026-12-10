@@ -33,7 +33,7 @@ class Case(unittest.TestCase):
     def kit(self, **kw: Any) -> Olssigo:
         """One Olssigo with the maps loaded (`maps()` — what a script does first)."""
         kit = gathered(Olssigo(kw.pop("api_key", KEY), base_url=self.server.url, **kw), self.events)
-        kit.maps()
+        kit.maps(group="default")
         return kit
 
     def two_boards(self):
@@ -81,7 +81,7 @@ class PK10FindByAddress(Case):
     def test_map_line_reads_any_address(self) -> None:
         self.two_boards()
         kit = self.kit()
-        (notice,) = [m for m in kit.maps() if m.page_key == N_KEY]
+        (notice,) = [m for m in kit.maps(group="default") if m.page_key == N_KEY]
         for url in ("https://board.example/bbs/view.php?id=7", "https://board.example/search?q=phone",
                     BOARD + "?sid=8f2a", BOARD + "?code=qna"):
             with self.subTest(url):
@@ -90,7 +90,7 @@ class PK10FindByAddress(Case):
 
     def test_maps_lines_carry_the_page_id(self) -> None:
         self.two_boards()
-        lines = {m.page_key: m for m in self.kit().maps()}
+        lines = {m.page_key: m for m in self.kit().maps(group="default")}
         self.assertEqual(lines[N_KEY].page_id, self.page_id(N_KEY))
         self.assertEqual(lines[N_KEY].url, NOTICE)
 
@@ -116,7 +116,7 @@ class PK10FindByAddress(Case):
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root, True)
         cache = DiskCache(root)
-        self.kit(cache=cache).maps()
+        self.kit(cache=cache).maps(group="default")
         names = [os.path.relpath(os.path.join(d, f), root)[:-5] for d, _, files in os.walk(root) for f in files
                  if f == "sync.json"]
         self.assertTrue(names)
@@ -148,7 +148,7 @@ class PK11Moved(Case):
     def test_read_on_another_board_on_purpose(self) -> None:
         notice, _ = self.two_boards()
         kit = self.kit()
-        (line,) = [m for m in kit.maps() if m.page_key == N_KEY]
+        (line,) = [m for m in kit.maps(group="default") if m.page_key == N_KEY]
         page = kit.read(html_v1(), FREE, final_url=FREE, map=line)
         self.assertEqual(page.verdict, "ok")
 
@@ -162,7 +162,7 @@ class PK12Rebuild(Case):
 
     def test_another_query_on_the_path_is_taken(self) -> None:
         kit = self.kit()
-        (line,) = kit.maps()
+        (line,) = kit.maps(group="default")
         result = kit.rebuild(captured(html_v2(), url=NOTICE + "&searchCnd=all&token=abc#top"), map=line)
         self.assertNotEqual(result.reason, "other_page")
         (sent,) = [r.payload for r in self.server.seen() if r.method == "POST" and r.path == "/v1/sdk/rescans"]
@@ -170,7 +170,7 @@ class PK12Rebuild(Case):
 
     def test_another_path_is_other_page(self) -> None:
         kit = self.kit()
-        (line,) = kit.maps()
+        (line,) = kit.maps(group="default")
         result = kit.rebuild(captured(html_v2(), url="https://board.example/bbs/view.php?code=notice"), map=line)
         self.assertEqual((result.status, result.reason), ("skipped", "other_page"))
 

@@ -5,8 +5,9 @@ map is found and rebuilt, what goes to the server and what the verdict does not 
 
 ## Inside the scraper you have
 
-A script with its own address list may leave `map=` out: `read(html, url=url)` finds the map by the address — a
-convenience for when there is one map on that path (below, "Finding a map by the address").
+A script with its own address list may leave `map=` out: `read(html, url=url)` finds the map by the address among the
+maps `maps()` loaded — a convenience for when there is one map on that path (below, "Finding a map by the address").
+Load the group those pages are in first.
 
 **requests** — pass what the response knows; the verdict gets better with it (404 is `gone`, a 403 challenge is
 `blocked`, a redirect to the home page is `moved`):
@@ -30,16 +31,15 @@ class BoardSpider(scrapy.Spider):
     olssigo = Olssigo(api_key="olg_...")
 
     def start_requests(self):
-        for m in self.olssigo.maps():                        # load the maps once; the addresses are your maps
+        for m in self.olssigo.maps(group="grp_city"):        # load the group once; the addresses are your maps
             yield scrapy.Request(m.url, self.parse, meta={"map": m.page_id, "page_no": 1})
 
     def parse(self, response):
         page_no, map_id = response.meta["page_no"], response.meta["map"]
         page = self.olssigo.read(response.body, response.url, map=map_id, page_no=page_no, status=response.status)
+        yield from page.records()                            # the units that read (ok · degraded)
         if not page.ok:
             self.logger.warning("%s %s %s", response.url, page.verdict, page.reasons)
-            return
-        yield from page.records()
         if page.next_page:                                   # the same page's map, the next page number
             yield response.follow(page.next_page, self.parse, meta={"map": map_id, "page_no": page_no + 1})
 ```
@@ -48,19 +48,20 @@ class BoardSpider(scrapy.Spider):
 
 ```python
 from playwright.sync_api import sync_playwright
-from olssigo import RebuildStatus, Verdict
+from olssigo import AdviceKind, RebuildStatus
 
 with sync_playwright() as p:
     browser = p.chromium.launch()
     tab = browser.new_page()
     tab.goto(url)
     page = olssigo.read(tab.content(), url=tab.url, rendered=True)
-    if page.verdict == Verdict.STALE:
+    if page.advice and page.advice[0].kind == AdviceKind.RESCAN:
         rebuilt = olssigo.rebuild(tab)                     # one call: collect · submit · check · (adopt)
+        if rebuilt.status == RebuildStatus.READY:
+            rebuilt = olssigo.adopt(rebuilt)
         if rebuilt.status == RebuildStatus.REPLACED:
             page = olssigo.read(tab.content(), url=tab.url, rendered=True)
-    if page.ok:
-        save(page.records())
+    save(page.records())                                   # the units that read (ok · degraded)
     browser.close()
 ```
 
@@ -85,20 +86,21 @@ for m in olssigo.maps(group="grp_city"):                           # only this g
     html = requests.get(m.url, timeout=30).text
     page = olssigo.read(html, m.url, map=m)                        # the page's PageOptions apply by themselves
     pages_to_read = m.options.extra.get("pages", 1)                # your own policy
-    if page.ok:
-        save(page.records())
+    save(page.records())                                           # the units that read (ok · degraded)
+    if not page.ok:
+        log(m.alias or m.page_id, page.verdict, page.reasons)
 ```
 
 - The names are fixed: `page` · `url` · `raise_on` · `spares` · `thresholds` · `auto_replace` · `wait` ·
-  `extra`. Every name but `page` is given by name; an unknown name is a `TypeError`.
+  `rebuild_every` · `retry_unrepaired_every` · `units` · `extra`. Every name but `page` is given by name; an unknown name is a `TypeError`.
 - `url` — the address to fetch the page from: `maps()` gives it as `m.url` (a page saved without its query, an
   address that needs a private value). Without it, `m.url` is the address saved with the page.
 - `read` · `rebuild` · `fetch_plan` · `schema` · `map` find the page of the map they use and take its `PageOptions` — also when you read
   another address with `map=`. A map file (`map=dict`) has no page, so no `PageOptions`.
 - Two `PageOptions` for one page, or an alias on two pages, is a `ValueError` (it names the Page IDs). A `PageOptions`
-  for a page that is not scanned yet is fine — it applies once it is. One that matches no page after `maps()` loaded
-  every page is a warning line on the `olssigo` logger (once), not an error — not after `maps(group=…)`, since a group
-  need not hold every page.
+  for a page that is not scanned yet is fine — it applies once it is. A `PageOptions` that matches none of the maps
+  loaded is not used; whether it took is in `m.options`. Only a Page ID loaded with `maps(page_ids=…)` that has no
+  map gives a warning line on the `olssigo` logger (once) — a group need not hold every page, so no other one does.
 - An alias can be changed in the console. For a script that runs for a long time without anyone watching, give its
   `PageOptions` the Page ID.
 - `olssigo.options(map)` gives a page's `PageOptions`.
@@ -113,7 +115,8 @@ address.
 ## Finding a map by the address
 
 A page is not identified by its address: it gets its key when you scan it, and its address is the one saved with it
-(`m.url`). `read(html, url=url)` without `map=` takes the map whose saved address fits `url` — extra pairs such as
+(`m.url`). `read(html, url=url)` without `map=` looks only among the maps loaded (below, "Loading maps"): it takes the
+map whose saved address fits `url` — extra pairs such as
 `&page=2` are fine — or the only map on that path. When several of your maps are on the path and none fits better,
 none is chosen: the page is `no_map` with their Page IDs in `page.candidates`, and you pass `map=`. Addresses whose
 query is an input — a detail page `?id=7`, a search `?q=…`, a session `?sid=…` — are read with `map=` too. A page
@@ -127,7 +130,7 @@ scanned with "Save full page addresses" off has no query in its saved address; g
 | Kind | Where | Which |
 |---|---|---|
 | **SDK settings** — the connection, the cache and the log, set once | `Olssigo(...)` only | `api_key` · `base_url` · `cache` · `transport` · `timeout` · `log_level` |
-| **Defaults** — usually set once, but a page may need another value | `Olssigo(...)` · a page's `PageOptions(...)` · a call | `raise_on` · `spares` · `pagination` · `list_headers` · `thresholds` · `auto_replace` · `wait` |
+| **Defaults** — usually set once, but a page may need another value | `Olssigo(...)` · a page's `PageOptions(...)` · a call | `raise_on` · `spares` · `pagination` · `list_headers` · `thresholds` · `auto_replace` · `wait` · `rebuild_every` · `retry_unrepaired_every` |
 | **One page** — the address to fetch it from and your own values | `PageOptions(...)` in `Olssigo(pages=[...])` | `url` · `extra` (and the defaults above, for that page) |
 | **Facts about this response** | the call only | `status` · `headers` · `final_url` · `rendered` · `page_no` · `map` |
 
@@ -154,7 +157,7 @@ page = olssigo.read(html, url=url, raise_on=(Verdict.STALE,))   # this page only
   `spares` — read with the page's spare maps when the current one no longer fits (default on). `thresholds` — the
   verdict's thresholds, `Thresholds(field_drop=0.7)` with only the ones to change (`record_ratio_low`,
   `record_ratio_high`, `field_drop`, `stale_field_share`, `pager_min_pages`, `field_empty_min_expected`); the defaults are the rule table's, the same as the browser extension's — other values can give another verdict than
-  the extension on the same page. `auto_replace` and `wait` are for rebuilding (below).
+  the extension on the same page. `auto_replace`, `wait` and `rebuild_every` are for rebuilding (below).
 - Every other value (intervals, limits) is in `olssigo.settings`.
 
 One `Olssigo` is safe to share between threads. `read` · `fetch_plan` · `schema` · `map` · `options` · `capture_script` ask the server
@@ -163,20 +166,51 @@ synchronous; in an async app run `maps()` and the rebuild calls with `asyncio.to
 another process gets its settings, its cache and the page list it loaded (a `transport` or `cache` of yours must be
 picklable too — otherwise a `TypeError` names it).
 
+## Loading maps
+
+`maps()` loads only what you name, and there is no "load everything". Give one of:
+
+- `group=` — a group ID from the console, or `"default"` (where a page is until you move it). The group comes with its
+  subgroups.
+- `page_ids=` — a list of Page IDs (`pg_…`). For picking a few maps; for many, put them in a group and load the
+  group. A long list goes in requests of 100 (`PAGE_IDS_MAX`), each counted by the server's limit.
+
+Neither, both, an empty list or something that is not a Page ID (an alias, say) is a `ValueError` before anything is
+sent; a group that does not exist is a `ValueError` too.
+
+With many maps, split them into groups and load the groups you use. The default group is read by going through your
+whole account, so its first load takes long when you have many maps; any other group is read by itself.
+
+A process may load several targets — `maps(group="a")`, then `maps(group="b")`. Reads (`read(html, url)`,
+`map="pg_…"`, an alias) look among everything loaded so far, and only there: a page not loaded is `no_map`.
+
+What changed in the extension reaches your script when you call `maps()` again after the interval — one request for
+everything loaded, however many targets:
+
+| In the extension | Seen by the next `maps()` |
+|---|---|
+| a new page scanned into a loaded group | its line and map files come in |
+| a page scanned again, or its map edited | the new map is the page's current one (event `map_refreshed`) |
+| a page or its maps deleted | its line goes |
+| a page moved into a loaded group, or out of it | it comes in, or goes |
+| a subgroup moved into or out of a loaded group | that group is loaded again |
+| a loaded group deleted | it is dropped; `maps(group=…)` with it is a `ValueError` |
+
 ## Requests to the server
 
 Making an `Olssigo` asks the server nothing and writes nothing; the first `maps()` writes the cache. `maps()` is the
-only call that loads. The page list comes whole — each line says its group, with the group tree — from
-`GET /v1/sdk/sync` (up to 300 pages an answer, no map files). Then the map files of the pages `maps()` was asked for
-(its `group` and subgroups, or every page) that are not cached yet come from `POST /v1/sdk/maps/batch`, 100 a request
-(`BATCH_MAPS_MAX`): each page's current map **and its spare maps**, so a read can try the spares with no request.
+only call that loads. A target's list — each line says its group, with the whole group tree — comes from
+`GET /v1/sdk/sync` (up to 300 pages an answer, no map files); what changed afterwards comes from the same path with a
+cursor, for every target loaded. Then the map files of the target's pages that are not cached yet come from
+`POST /v1/sdk/maps/batch`, 100 a request (`BATCH_MAPS_MAX`): each page's current map **and its spare maps**, so a read
+can try the spares with no request.
 
 | Call | Requests |
 |---|---|
 | `Olssigo(...)` | none |
-| `maps()`, the first time | the list (900 pages: one request), then the files (900 pages with two extractions each: 18 requests) |
-| `maps()` again | within the interval: none, or only the files of a group not loaded yet. After it: one list request — what changed since (new and edited maps, pages that moved group or got an alias, the tree if it changed) — and the new files of the pages asked for |
-| `maps(group="grp_city")` | the same list; the files of that group only (a group id from the console, or `"default"`; subgroups included). A page of another group reads `no_map` with a `map_not_loaded` event until `maps()` is called with its group |
+| `maps(group="grp_city")`, the first time | that group's list (900 pages: three requests), then its files (900 pages with two extractions each: 18 requests) |
+| `maps(page_ids=[…])`, the first time | one request per 100 Page IDs, then their files |
+| `maps(…)` again | within the interval: none, or only missing files. After it: one request — what changed since in everything loaded (new and edited maps, pages that moved group or got an alias, the tree if it changed) — and the new files of the target asked for |
 | `read` · `fetch_plan` · `schema` · `map` · `spare_maps` · `options` · `capture_script` | none — they use what `maps()` loaded, in this process or else in the cache folder |
 | `rebuild` · `rebuild_result` · `adopt` · `revert` | their own requests. After `adopt` and `revert` the next read uses the new map without `maps()` |
 
@@ -198,13 +232,14 @@ page, a read of that page uses a spare map this SDK reads, else it is `no_map` �
 it is `skipped` (`sdk_too_old`). `pip install -U olssigo` reads it.
 
 Maps are kept in `~/.olssigo` (`settings.CACHE_DIR`), which only you can read (folders 0700, files 0600 — a map file
-holds the page's saved address): `maps/<map id>` per map file and `accounts/<account>/sync` — the page list, its cursor,
-the interval and which map files were written when. A map file never changes once written, so it is downloaded once;
+holds the page's saved address): `maps/<map id>` per map file and `accounts/<account>/sync` — the targets loaded, their
+lines, the cursor, the interval and which map files were written when. A map file never changes once written, so it is downloaded once;
 the page list keeps a cursor, so the next `maps()` asks only for what changed. After a list, a map file no page points
 at any more (current or spare) is deleted once it is older than `CACHE_KEEP_SECONDS` (a day — another process may have
 just written it); a cache of your own is cleaned the same way through its `delete`. A folder from an older SDK is read
-again from the server; files an older layout left are not cleaned (delete the folder if you like). Several processes
-may share the folder: every write goes to a temporary file and is renamed into place. A folder that cannot be
+again from the server, and the map files it listed are cleaned the same way. Several processes may share the folder,
+each loading its own targets: every write goes to a temporary file and is renamed into place, and a process that finds
+another's write since it read the folder keeps both sets of targets. A folder that cannot be
 written (a read-only file system) is replaced by memory for the run, with one warning line — pass `cache=` a folder
 you can write, or `MemoryCache()` to say so. What you read never goes to the server.
 
@@ -214,17 +249,19 @@ you can write, or `MemoryCache()` to say so. What you read never goes to the ser
 |---|---|
 | `page.verdict` | one word — `ok` · `degraded` · `stale` · `blocked` · `gone` · `unavailable` · `moved` · `needs_browser` · `no_map` (`Verdict`) |
 | `page.ok` | **can the data be used** — `True` for `ok` and `degraded` |
-| `page.reasons` | why — sentences for people: log them, do not parse them. Tell cases apart in code with `page.verdict` (a constant) and `page.signals` (numbers) |
+| `page.reasons` | why — sentences for people: log them, do not parse them. Tell cases apart in code with `page.verdict` (a constant), `page.reason_kinds` and `page.signals` (numbers) |
+| `page.reason_kinds` | the reasons as constants (`ReasonKind`), one per reason of the units, in order, without repeats — empty for a whole-page verdict (below, "Why, as constants") |
 | `page.page_id` | the page's Page ID — `None` for a map file and for `no_map` |
 | `page.candidates` | when the verdict is `no_map` because several of your maps are on this path: their Page IDs (none is chosen — read with `map=`). Otherwise empty |
 | `page.page_key` | the page's key, as `maps()` and the server give it (made when the page was scanned, not from its address) — `None` for `no_map` |
-| `page.lists` · `page.single_records` | per unit: `key`, `name`, `verdict`, `reasons`, boxes → rows (`fields`, `actions`), `pagination`, `signals` |
+| `page.lists` · `page.single_records` | per unit: `key`, `name`, `verdict`, `reasons`, `reason_kinds`, boxes → rows (`fields`, `actions`), `pagination`, `signals` |
 | `page.signals` | per unit key — the scan's numbers next to this read's (see below) |
 | `page.next_page` | the next page's address, when the map has a pager |
 | `page.map_id` · `page.map_role` | which map read it — `current`, or `spare` (another extraction of the page — `MapRole`) |
 | `page.retry_after` | seconds to wait, when the site said so: a 429, a 503 with `Retry-After` (also on `PageBlocked.retry_after`), or `unavailable` |
 | `page.advice` | what to try next — `Advice`s, cheapest first, each with `kind` · `why` · `data` · `text`; empty for `ok` and `degraded` (below, "What to try") |
 | `page.challenge_marks` | the page looks like a human check (below, "What to try") — only the advice uses it |
+| `page.read_units` | the list keys `read(units=…)` read — `None` when every unit was read (below, "Reading only some units") |
 | `page.to_dict()` · `page.to_json()` | plain JSON (the rows are its `records`) |
 
 ### What a map reads
@@ -280,6 +317,46 @@ What each verdict means:
 
 `page.advice` gives the same in code, cheapest first, with the evidence (below, "What to try").
 
+### Why, as constants
+
+Each reason sentence of a unit has one kind: `unit.reason_kinds` (in `page.units`, and `reason_kinds` on each unit of
+`page.lists` · `page.single_records`) is in the same order as its `reasons`; `page.reason_kinds` gathers the units'
+kinds without repeats. Compare these in code — the sentences carry numbers and may be worded better later.
+
+| Sentence | `ReasonKind` | Verdict | Meaning |
+|---|---|---|---|
+| `no lists matched` | `NO_LISTS` | `stale` | the list's selector finds nothing on the page |
+| `no records matched` | `NO_RECORDS` | `stale` | the records' selector finds nothing |
+| `record not found` | `RECORD_NOT_FOUND` | `stale` | a single record's selector finds nothing |
+| `record matched N` | `RECORD_MATCHED_MANY` | `stale` | a single record's selector finds N places |
+| `every field empty` | `EVERY_FIELD_EMPTY` | `stale` | records were found, but no field has a value |
+| `N of M fields empty` | `FIELDS_EMPTY` | `stale` | most fields that had values at the scan are empty |
+| `structure changed` | `STRUCTURE_CHANGED` | `stale` | the rows are built differently, and there are fewer |
+| `records A -> B` | `FEWER_RECORDS` | `degraded` | far fewer rows than at the scan |
+| `more records A -> B` | `MORE_RECORDS` | `degraded` | far more rows than at the scan |
+| `field K miss …` | `FIELD_MISS` | `degraded` | a field is empty more often than at the scan |
+| `field K shape changed` | `FIELD_SHAPE` | `degraded` | a field's values look different — numbers for text, much longer or shorter |
+| `field K same in all rows` | `FIELD_SAME` | `degraded` | a field that varied has one value in every row |
+| `header K changed` · `label …` · `heading …` · `action …` | `TEXT_CHANGED` | `degraded` | a heading, label or button reads differently |
+| `rendering changed` | `RENDERING_CHANGED` | `degraded` | the page draws its content another way |
+| `pager gone` | `PAGER_GONE` | `degraded` | the links to the next pages are not found |
+| `robots.txt now disallows` | `ROBOTS` | `blocked` | the site's robots.txt now disallows the page |
+| `sign-in now required` | `SIGN_IN` | `blocked` | the page now asks for a sign-in |
+| `bot protection appeared` | `BOT_PROTECTION` | `blocked` | bot protection the map did not have |
+| `http N` | `HTTP_STATUS` | `blocked` | the site answered 403, 429 or 503 |
+| `page elements X -> Y` | `PAGE_SHRANK` | `blocked` | the page is much smaller than the map's — another screen came |
+| `page elements Y < records N` | `PAGE_SMALLER_THAN_RECORDS` | `blocked` | the page has fewer elements than the map has records |
+
+A whole-page verdict (`gone` · `unavailable` · `moved` · `needs_browser` · `no_map`) has reason sentences (`http 404`,
+say) but no `reason_kinds` — the verdict says it.
+
+What the kinds can and cannot tell you. Records found but read wrong (`STRUCTURE_CHANGED` · `FIELDS_EMPTY` ·
+`EVERY_FIELD_EMPTY` · `RECORD_MATCHED_MANY`) means the map's selectors are off. Nothing found (`NO_LISTS` ·
+`NO_RECORDS` · `RECORD_NOT_FOUND`) means the site changed, or that part is not on the page right now, or it was not
+drawn yet (it loads on scroll, or late) — the kinds alone cannot tell these three apart. To narrow it down you can
+keep your own count in your store, say of runs in a row that found nothing; the longer you wait, the later a real
+repair comes.
+
 `gone`, `unavailable` and `moved` are told from the response before the verdict table; then the table decides, the
 same as the extension. When your `url` has no map but
 `final_url` is a page with one, that map reads it.
@@ -293,7 +370,8 @@ that is newer than this SDK reads — `pip install -U olssigo`), and `ValueError
 (with `err.retry_after`) · `PageMoved` (`err.final_url`) · `NoMap`.
 
 The result types come from `olssigo` too, for your type hints: `Page` (`read`), `MapList` · `MapLine` (`maps`,
-`revert`), `Rebuild` (`rebuild` · `rebuild_result` · `adopt`), `FetchPlan`, `Schema`.
+`revert` — with `last_rebuild`, below), `Rebuild` (`rebuild` · `rebuild_result` · `adopt` — with `retry_at` for an
+`interval` skip), `FetchPlan`, `Schema`.
 
 ## What to try
 
@@ -326,7 +404,7 @@ The order, by verdict (the first row that applies):
 | `moved` | `CHECK_ADDRESS`, then `SIGN_IN` if the map's page needed sign-in | `final_url` |
 | `gone` | `REMOVE` | |
 | `stale` | `RESCAN` (rescan in the extension, or `rebuild()`) | |
-| `no_map` | `CHOOSE_MAP` (several maps fit), `LOAD_GROUP` (its group is not loaded), `UPGRADE` (the map is newer than this SDK reads), else `SCAN` | `candidates` / `group_id` |
+| `no_map` | `CHOOSE_MAP` (several maps fit), `UPGRADE` (the map is newer than this SDK reads), none when a loaded page's map file could not be downloaded (event `map_not_loaded`), else `SCAN` (load its group or page with `maps()`, or scan it) | `candidates` |
 
 The values come from the map's fetch hints (`fetch_plan(map)` — `viewport`, `locale`, `wait_for`, `delay`, and `proxy`
 only when one was set for the page in the extension; otherwise `None`) and from the response (`retry_after` from
@@ -360,7 +438,9 @@ take either (`raise_on=(Verdict.STALE,)` or `("stale",)`).
 | `Verdict` | `page.verdict` · `raise_on` | `OK` · `DEGRADED` · `STALE` · `BLOCKED` · `GONE` · `UNAVAILABLE` · `MOVED` · `NEEDS_BROWSER` · `NO_MAP` |
 | `EventKind` | `event.kind` | every kind in the table below (`STALE` … `MAP_REPLACED` … `RESCAN_UNMEASURED`) |
 | `RebuildStatus` | `result.status` | `REPLACED` · `READY` · `REJECTED` · `SKIPPED` · `FAILED` · `PENDING` |
-| `RebuildReason` | `result.reason` · `RevertRefused.reason` | `CHECK` · `KEYS_CHANGED` · `CANDIDATE_CHANGED` · `SDK_TOO_OLD` · `NO_MAP` · `STATUS` · `OTHER_PAGE` · `INTERVAL` · `LIMIT` · `SAME_PAGE` · `TOO_MANY_NODES` · `RESCANS_OFF` · `NO_CREDITS` · `SERVER` · `NOT_FOUND` · `NOT_SDK_MAP` · `FAILED` · `EXPIRED` |
+| `RebuildReason` | `result.reason` · `RevertRefused.reason` | `CHECK` · `KEYS_CHANGED` · `CANDIDATE_CHANGED` · `SDK_TOO_OLD` · `NO_MAP` · `STATUS` · `OTHER_PAGE` · `INTERVAL` · `NOT_BROKEN` · `ALREADY_TRIED` · `BLOCKED` · `MAP_CHANGED` · `SAME_PAGE` · `TOO_MANY_NODES` · `RESCANS_OFF` · `NO_CREDITS` · `SERVER` · `NOT_FOUND` · `NOT_SDK_MAP` · `FAILED` · `EXPIRED` |
+| `RebuildUnit` | `result.units[key]` | `KEPT` · `REPAIRED` · `UNREPAIRED` |
+| `LeftOutReason` | `result.left_out[key]` | `NOT_READ` · `KEYS_LOST` |
 | `AutoReplace` | `auto_replace` | `NEVER` · `ALWAYS` · `SAME_KEYS` (`False` · `True` are taken too) |
 | `MapRole` | `page.map_role` | `CURRENT` · `SPARE` |
 | `RobotsState` | `fetch_plan(map).robots` | `ALLOWED` · `DISALLOWED` · `UNKNOWN` |
@@ -368,7 +448,8 @@ take either (`raise_on=(Verdict.STALE,)` or `("stale",)`).
 | `FetchMode` | `fetch_plan(map).mode` | `HTTP` · `BROWSER` · `UNKNOWN` |
 | `UnitKind` | `schema(map).units[].kind` | `LIST` · `RECORD` |
 | `LogLevel` | `Olssigo(log_level=...)` | `INFO` · `WARNING` · `ERROR` · `OFF` |
-| `AdviceKind` | `page.advice[].kind` | `WAIT` · `SLOW_DOWN` · `RETRY_LATER` · `RENDER` · `SIGN_IN` · `CHANGE_NETWORK` · `CHALLENGE` · `CHECK_ADDRESS` · `REMOVE` · `RESCAN` · `STOP` · `SCAN` · `CHOOSE_MAP` · `LOAD_GROUP` · `UPGRADE` |
+| `ReasonKind` | `page.reason_kinds` · `unit.reason_kinds` | every kind in the table above (`NO_LISTS` … `PAGE_SMALLER_THAN_RECORDS`) |
+| `AdviceKind` | `page.advice[].kind` | `WAIT` · `SLOW_DOWN` · `RETRY_LATER` · `RENDER` · `SIGN_IN` · `CHANGE_NETWORK` · `CHALLENGE` · `CHECK_ADDRESS` · `REMOVE` · `RESCAN` · `STOP` · `SCAN` · `CHOOSE_MAP` · `UPGRADE` |
 
 ```python
 from olssigo import EventKind, Verdict
@@ -423,12 +504,12 @@ chooses lines, every event is on the result.
 | `degraded` | some fields came back empty or the count changed a lot — the data is usable |
 | `other_page` · `read_without` · `vendor_seen` · `link_not_address` | worth knowing about the read |
 | `spare_used` | a spare map read the page (below) |
-| `map_not_loaded` | the page is in your list but its map file was not loaded — `data.cause`: `not_in_group` (call `maps()` with its group, `data.group_id`) · `download_failed` (`maps()` could not download it — call it again) |
+| `map_not_loaded` | the page was loaded but its map file could not be downloaded — `data.cause`: `download_failed` (call `maps()` again) |
 | `map_too_new` | the page's map is a newer version than this SDK reads (`data.version` · `data.max`) — upgrade olssigo. Once per page in `maps().events`; a read uses a spare this SDK reads (`map_role: spare`), else is `no_map` |
 | `map_refreshed` | `maps()` brought a new current map for the page (`data.previous_map_id` · `data.map_id`) |
 | `cached_maps` | the server did not answer; the cache did |
 | `throttled` | the server asked to wait (`data.retry_after` seconds); the maps already loaded were used |
-| `rescan_submitted` · `rescan_ready` · `rescan_unchecked` · `map_replaced` · `rescan_rejected` · `rescan_skipped` · `rescan_failed` · `map_reverted` · `viewport_mismatch` | rebuilding (below) |
+| `rescan_submitted` · `rescan_resumed` · `rescan_ready` · `rescan_unchecked` · `rescan_left_out` · `map_replaced` · `rescan_rejected` · `rescan_skipped` · `rescan_failed` · `map_reverted` · `viewport_mismatch` | rebuilding (below) — `rescan_resumed`: an open rebuild was taken up (`data.ticket` · `data.status`); `rescan_left_out`: fixes the check did not use (`data.left_out`) |
 
 "Tell me only when it changed" needs the previous verdict — keep it in your store and compare; every event and page
 carries the map id, the unit and the verdict to compare with.
@@ -464,26 +545,60 @@ captured = run_in_my_browser(script)       # what the script returns
 result = olssigo.rebuild(captured)
 ```
 
-| `result.status` | |
-|---|---|
-| `replaced` | the rebuilt map is the page's current map now |
-| `ready` | it passed the check and was not adopted (`auto_replace=False`) — `olssigo.adopt(result)` |
-| `rejected` | `result.reason`: `check` (it does not read the screen you captured) · `keys_changed` (`auto_replace=AutoReplace.SAME_KEYS`) · `candidate_changed` · `sdk_too_old` (the rebuilt map is a newer version than this SDK reads — left on the server) |
-| `skipped` | not submitted — `result.reason`: `no_map` · `status` (the page did not answer 200) · `other_page` · `interval` · `rescans_off` · `limit` · `same_page` · `too_many_nodes` (the page has more nodes than the model takes — checked before sending when the model's limit is known, else as the server answers) · `sdk_too_old` (the page's map is newer than this SDK reads, or the server takes this rebuild only from a newer SDK) · `no_credits` · `server` |
-| `failed` | the server could not rebuild it |
-| `pending` | not done yet — keep `result.ticket` (JSON) and ask later with `olssigo.rebuild_result(ticket)` |
+What happened, whether credits were spent, and what to do next:
+
+| `result.status` · `result.reason` | What happened | Credits | Next |
+|---|---|---|---|
+| `replaced` | the rebuilt map passed the check and is the page's map now | spent | read again |
+| `ready` | it passed the check and was not adopted (`auto_replace=NEVER`) | spent | look at `result.units` and `result.key_changes`, then `olssigo.adopt(result)`. Left, the next `rebuild()` gives it again for three days, with no credits; then the page is rebuilt and charged again (below) |
+| `rejected` · `check` | it does not read the screen you captured — a map built anew must read it `ok` with records; a rebuild that fixes some units must leave every `KEPT` unit as it read before | spent | rescan in the extension — the server will not rebuild this same screen for a while |
+| `rejected` · `keys_changed` | it passed, but a list, record or field key of the previous map is gone (`auto_replace=SAME_KEYS` — new keys are fine) — the page keeps its map | spent | `result.key_changes` says which; rescan in the extension, or rebuild with another `auto_replace` |
+| `rejected` · `candidate_changed` | the page's map was edited in the extension between the check and the adopt, and again after the second check | spent | rebuild again later |
+| `rejected` · `sdk_too_old` | the rebuilt map is a newer version than this SDK reads — left on the server | spent | `pip install -U olssigo` |
+| `failed` | the server could not rebuild it | the failure cost | rescan in the extension |
+| `pending` | not done yet — what `rebuild()` gives at once with `wait=0`, the default | held, spent when it is done | nothing: the next `rebuild()` of the page takes it up, on any machine, for three days (`result.resumed`). Or keep `result.ticket` (JSON) and ask with `olssigo.rebuild_result(ticket, captured=…)` |
+| `skipped` · `interval` | the page was rebuilt within `rebuild_every` — nothing captured, nothing sent | none | wait for `result.retry_at`, or `force=True` |
+| `skipped` · `not_broken` | every unit reads the captured page — nothing to fix, even with `force=True` | none | to rebuild units that read, choose them: `rebuild(…, units=[…])` |
+| `skipped` · `already_tried` | every unit that does not read was marked by a rebuild within `retry_unrepaired_every` (`unrepaired_at`) | none | wait for `result.retry_at`; or scroll to the part and `force=True`; or rescan in the extension |
+| `skipped` · `blocked` | the captured page is a block screen (bot protection, sign-in, an access-limited page) — a map of it would map that screen | none | change how the browser fetches (`page.advice`) |
+| `skipped` · `map_changed` | the page's map changed on the server since `maps()` — a unit turned off in the extension, or a rescan | none | call `maps()` again, then rebuild |
+| `skipped` · `rescans_off` | **Allow the SDK to rebuild maps** is off | none | turn it on in the console's API key page |
+| `skipped` · `no_credits` | not enough credits | none | when you have credits again |
+| `skipped` · `same_page` | the server rebuilt this same screen lately and it was not adopted | none | rescan in the extension; another screen is taken |
+| `skipped` · `status` · `other_page` | the captured page did not answer 200, or is not the map's page | none | check what the browser opened |
+| `skipped` · `too_many_nodes` | the page has more nodes than the model takes (checked before sending when the limit is known, else as the server answers) | none | rescan in the extension |
+| `skipped` · `no_map` | no loaded map for the page | none | load its group or page with `maps()`, or pass `map=` |
+| `skipped` · `sdk_too_old` | the page's map is newer than this SDK reads, or the server takes this rebuild only from a newer SDK | none | `pip install -U olssigo` |
+| `skipped` · `server` | the server did not answer | none | try again later |
+
+A rebuild of the page that is under way, or finished a few minutes ago, is handed back instead of a new one
+(`result.ticket["deduped"]`) — no second charge. `rebuild_result`, `adopt` and `revert` spend nothing.
+
+A rebuild where the model found none of the units to fix is not `failed`: the map comes back with those units marked
+(`ready` or `replaced`, every unit `KEPT` or `UNREPAIRED`), and it costs what a failed scan costs.
+
+**A rebuild that leaves the map as it was.** When credits are spent and the page keeps its map, what happens next:
+
+- `pending` — nothing to keep: the next `rebuild()` of the page takes it up, on any machine, for three days. A script
+  that runs less often than that gives `wait`.
+- `ready` not adopted, or `rejected` with `keys_changed` · `candidate_changed` · `sdk_too_old` — for three days the
+  next `rebuild()` gives the same answer again, with no credits; after that the page is sent, and charged, again once
+  `rebuild_every` has passed. Adopt what is `ready`. For `keys_changed`, have a person look and decide; until then
+  give the page a long `rebuild_every` in its `PageOptions`.
+- `rejected` with `check`, and `failed`, are closed: the next call goes on to `rebuild_every`, and the server does not
+  rebuild that same screen again for a while (`same_page`).
 
 `result.key_changes` says which list and field keys carry over; `result.map_id` is the rebuilt map.
 
 - Rebuilding is off until you turn on **Allow the SDK to rebuild maps** on the console's API key page (each rebuild
   spends credits like a scan); while it is off a rebuild is `skipped` with `rescans_off`.
 - Only the page's nodes (and its address, viewport, scroll) go to Olssigo — not its HTML. The rebuilt map is checked
-  here, on the screen you captured (it must read `ok` with records), then adopted or not by `auto_replace`
-  (`AutoReplace`): `NEVER` (default) gives `ready`; `ALWAYS` adopts; `SAME_KEYS` adopts only when every list and field
-  key carries over (your table's columns stay). `wait` is how long `rebuild` waits for the server (default 0: `pending`, ask in your next run).
+  here, on the screen you captured (above, "What a rebuild changes"), then adopted or not by `auto_replace`
+  (`AutoReplace`). `wait` is how long `rebuild` waits for the server (default 0: `pending`, taken up by the next
+  `rebuild()`).
 - The server joins the rebuilt map to the previous one the way the extension does on a rescan — where a list's key
-  cannot carry over, `map_replaced` lists the key changes. The server keeps one rebuild per page at a time and a daily
-  limit per page.
+  cannot carry over, `map_replaced` lists the key changes. The server keeps one rebuild per page at a time; how often
+  a page is rebuilt is yours to set (`rebuild_every`, below).
 - The capture script reads the page as it is when you call it — scroll or click first if the records load later. It
   also fetches the page once more without cookies and keeps only its structure (tags, classes, positions, the shape of
   values — no text, no addresses). That structure, its status and the next-page links go with the rebuild, and the
@@ -499,7 +614,137 @@ result = olssigo.rebuild(captured)
   rebuild that same screen again for a while (`same_page`).
 - `olssigo.revert(map)` undoes a map the SDK rebuilt (maps made in the extension are refused: `RevertRefused`) and
   gives the page's line as `maps()` would (a `MapLine`, with `options` and the call's `events`).
-- Pages that are gone, down, blocked or redirected are never rebuilt — those are not map problems.
+- Pages that are gone, down, blocked or redirected are never rebuilt — those are not map problems. The SDK reads the
+  captured page before sending: a block screen is `skipped` with `blocked`, a 404 · 5xx with `status`, another page
+  with `other_page`.
+
+### What a rebuild changes
+
+A rebuild fixes only the units — lists and single records — that do not read the page you captured; the SDK reads it
+with the current map first, and sends their keys (nothing of the page's text or data). The units that read stay exactly
+as they were. A rebuild adds no unit and removes none: a new part of the page is scanned in the extension. The
+exception: when no unit reads the page, the map is built anew, as a rescan would, and its units may differ from the
+old ones.
+
+| `result.units[key]` (`RebuildUnit`) | What happened | Next |
+|---|---|---|
+| `KEPT` | it read the page, and was left as it was | — |
+| `REPAIRED` | it did not read the page; the rebuilt one does | read again |
+| `UNREPAIRED` | it did not read the page, and the rebuild could not fix it — the map marks it (`unrepaired_at`) | below |
+
+`result.units` is `None` for a map built anew. The check here is per unit: a `KEPT` unit must read the captured page
+as it did before; a `REPAIRED` one must read it (`ok` or `degraded`, with records). A fix that does not pass is left
+out — the candidate is asked for again without it, with no second run of the model — and the unit stays `UNREPAIRED`:
+
+| `result.left_out[key]` (`LeftOutReason`) | Why the fix was not used |
+|---|---|
+| `NOT_READ` | the fixed unit still does not read the captured page |
+| `KEYS_LOST` | it drops a field key of the previous map, and `auto_replace` is `SAME_KEYS` |
+
+`result.left_out` is empty when every fix was used; the event `rescan_left_out` carries it too. A `KEPT` unit that
+reads differently on the candidate fails the whole rebuild (`rejected`, `check`).
+
+What `auto_replace` means for a rebuild that fixes some units:
+
+| `auto_replace` | A rebuild that fixes some units | A map built anew |
+|---|---|---|
+| `NEVER` (default) | `ready`: look at `result.key_changes` and `result.units`, then `adopt()`. A mark is kept only on a map you adopt | `ready`, the same |
+| `SAME_KEYS` | adopts, but uses no fix that drops a field key (`KEYS_LOST`): that unit stays `stale` and is marked | adopts when every list, record and field key of the previous map is still there — new keys are fine; else `rejected` (`keys_changed`) |
+| `ALWAYS` | adopts every fix that reads the page | adopts |
+
+To rebuild a marked unit with another `auto_replace`, pass `force=True`, or choose the unit with `units=`.
+
+### What a mark says: `unrepaired_at`
+
+`unrepaired_at` — on `page.units`, `olssigo.schema(m).units` and in the map's baseline — is when a rebuild last could
+not fix the unit (a UTC `datetime`, or `None`). It says a rebuild tried and failed to fix it, not that the part is gone
+from the page. Three common causes:
+
+- the part was not on the page then — an event banner, "no posts today", a list that fills up later;
+- it was not drawn on the screen captured — scroll to it, or wait for it, before `rebuild()`;
+- its layout changed more than a rebuild can follow — rescan the page in the extension.
+
+A mark changes no verdict: the unit still reads `stale`. A mark is a record of that rebuild, not the unit's state now:
+when the part comes back and the unit reads again, the mark stays — the next rebuild of the page, or a rescan in the
+extension, clears it. The state now is `unit.verdict`. While the mark is younger than `retry_unrepaired_every` (30 days by default; `Olssigo(…)` or
+a page's `PageOptions(…)`; a `timedelta`, seconds, or `None` for only with `force=True`), a page whose only units
+that do not read are marked is not sent (`already_tried`). A unit that newly stops reading is sent at once.
+
+To judge a page by its other units while a marked part is missing, read every unit and judge by the ones with no
+mark:
+
+```python
+page = olssigo.read(html, map=m)                  # marked units are read too: their rows come back with the part
+steady = [u for u in page.units if u.unrepaired_at is None]
+verdict = page.verdict_for(steady)                # no steady unit: `stale` — a page for a person to look at
+```
+
+Do not leave marked units out with `read(units=…)`: the mark stays after the part comes back, so their rows would
+never come back. `units=` is for units you never use, such as a side list.
+
+### Choosing what to rebuild: `units=`
+
+`rebuild(tab, map=m, units=[…])` sends the units you choose as they are — even ones that read the page, or carry a
+mark — and leaves the others as they are (`KEPT`). It takes what `read(units=…)` takes (`SchemaUnit`s, `UnitResult`s
+or list keys; a single string is a `TypeError`, an empty list or a key the map does not read a `ValueError`). It is the
+only way to rebuild a unit that reads the page: `force=True` passes `rebuild_every` and the marks, not `not_broken`.
+Choosing every unit builds the map anew. `rebuild_every` still holds, a block screen is still not sent, and the check
+and `auto_replace` are the same.
+
+```python
+from olssigo import Verdict
+
+page = olssigo.read(tab.content(), map=m, rendered=True)
+thin = [u for u in page.units                     # still read, but their titles are going empty
+        if u.verdict == Verdict.DEGRADED
+        and any(f["role"] == "title" and (f["fill_now"] or 0) < 0.5 for f in u.fields.values())]
+if thin:
+    result = olssigo.rebuild(tab, map=m, units=thin)
+```
+
+### Picking up an open rebuild
+
+Before anything else — the interval, `units=` — `rebuild()` looks at `m.last_rebuild.id`: the page's last rebuild,
+submitted from this or any machine. If it is still open (not adopted, declined, failed or expired), the call asks for
+its state once instead of submitting again, spends nothing, and sets `result.resumed` (event `rescan_resumed`):
+
+| The open rebuild | `rebuild()` gives |
+|---|---|
+| still running | `pending` again — a browser is not captured |
+| done, for the map the page has | the rebuilt map, checked on the page as it is now (a browser is captured only then; a capture you passed is used) and adopted per `auto_replace` |
+| done, but the captured page is a block screen, another status or another page | `skipped` (`blocked` · `status` · `other_page`), left open for the next call |
+| failed | `failed`, once |
+| expired (three days), declined, or made for a map the page no longer has | closed — the call goes on as usual |
+
+Closed means adopted, failed, rejected by the check, reverted or expired; the SDK keeps that in the cache, so a closed
+rebuild costs no request. `force=True` skips this and submits a new one. `rebuild_result(ticket, captured=…)` still
+works for code that keeps tickets.
+
+### How often: `rebuild_every`
+
+A page is rebuilt at most once per `rebuild_every` — one day by default (`Olssigo(rebuild_every=…)`, or one page's
+`PageOptions(rebuild_every=…)`; a `timedelta`, seconds, or `None` for no limit; `0` on a page lets it be rebuilt any
+time). The check is made right after the map is found and an open rebuild is looked at (above), before anything is
+captured: within the interval `rebuild()` returns `skipped` with `interval` and `result.retry_at` (a UTC `datetime`),
+with no credits — and no request, unless the page had an open rebuild, whose state is asked for once. `force=True`
+rebuilds anyway. `rebuild_result(ticket)` for a rebuild already sent is never held back.
+
+It counts from `m.last_rebuild` (`None`, or `.at` — a UTC `datetime` — and `.id`, the rebuild): the last time the server **accepted** a rebuild of
+the page, from any machine, whatever came of it — adopted, rejected or failed. When it changes and who sees it:
+
+- A rebuild of yours is accepted (or one under way is handed back): written into the cache at once — this process,
+  and every process sharing the cache folder, sees it before the next `rebuild()`.
+- Another machine's rebuild: seen on your next `maps()` after the sync interval (a few minutes). Two machines that
+  rebuild the same page inside those minutes both send — the server hands the second one the first one's rebuild while
+  it is under way or for a few minutes after it finished, so it is charged once.
+- A rebuild the server did not accept (`skipped`) changes nothing: the next try is not held back.
+
+**Pages that repeat.** A page that shows a part only at times — an event banner, "no posts today", a list that fills
+up in the morning — reads `stale` while the part is missing, and a rebuild then has nothing to find. That rebuild marks
+the unit, and the page is not sent again for it for `retry_unrepaired_every` (30 days). Say a script runs every hour
+over 1,000 maps and 50 of them are like that: each of the 50 is rebuilt once, then not again for 30 days — 50
+rebuilds a month, where a loop with no interval and no marks would send up to 50 × 24 = 1,200 a day. With
+`auto_replace=NEVER` the mark is kept only on a map you adopt.
 
 Limits: a page keeps three extractions, so a site with more than three layouts pushes the oldest out. The memory of
 which map fit last lives in your process only.
@@ -513,7 +758,7 @@ and from page 2 on the record counts are not compared with the scan.
 When the map has a pager, follow `page.next_page`:
 
 ```python
-line = olssigo.maps()[0]
+line = olssigo.maps(group="grp_city")[0]
 url, page_no = line.url, 1
 while url and page_no <= 3:
     html = requests.get(url, timeout=30).text
@@ -590,10 +835,71 @@ else:
 `page.records()`, in order (a list with several layouts gives each row only its own layout's fields; `columns` holds
 them all) — the counts seen at scan time, and the pager.
 
-`olssigo.maps()` loads and lists your pages with a map (`page_id` · `url` · `alias` · `page_key` · `map_id` · `group`
-with `maps(group=…)` · `options`). `olssigo.map(m)` gives a page's map file itself (the JSON the server keeps — to look
+`olssigo.maps(group=…)` (or `page_ids=…`) loads and lists those pages with a map (`page_id` · `url` · `alias` ·
+`page_key` · `map_id` · `group` · `options`). `olssigo.map(m)` gives a page's map file itself (the JSON the server keeps — to look
 at its selectors, or to debug), `None` when there is no such map; `olssigo.spare_maps(m)` its spare maps, newest first.
 Each is a copy. `fetch_plan` · `schema` · `map` · `spare_maps` send no request.
+
+## Reading only some units
+
+`read(html, map=m, units=…)` reads only the units given; the others are left out of everything the read gives. It is
+for units of no use to you at all — a side list, a promo box. A part that comes and goes is read, not left out (above,
+"What a mark says"). Choose
+them before reading from `olssigo.schema(m)`, by a rule that holds for every map — not by keys written in your code.
+
+| `SchemaUnit` | What it is | To choose by |
+|---|---|---|
+| `list_key` | the unit's key in this map | what you pass — take it from here, do not write it down |
+| `kind` | `UnitKind.LIST` or `RECORD` (a single record) | lists only, or the single records only |
+| `name` | the list's name (renamed in the extension, else its header) | a name your rule knows |
+| `fields` | per field `key` · `type` · `role` · `fill_scan` · `hidden_scan` · `same_in_all` · `image_size` | a unit with a title (`role`), filled in most records (`fill_scan`) |
+| `expected_records` · `expected_boxes` | records and boxes at the scan | units big enough to matter |
+| `pager` · `has_headers` · `actions` | its pager, whether it has header places, its action keys | lists that page, or that carry headers |
+| `place` | where it was at the scan (`width_share` · `in_first_screen` …; `None` in older maps) | the main column, not a side bar |
+| `columns` | the keys of its rows, in order | your table's columns |
+| `unrepaired_at` | when a rebuild last could not fix it (UTC `datetime`; `None` when none) — above, "What a mark says" | not for choosing: a marked unit's part may come back — judge with `page.verdict_for()` instead |
+
+```python
+from olssigo import UnitKind
+
+def steady(unit):
+    """Yours: a list with a title field and 10 records or more at the scan."""
+    return (unit.kind == UnitKind.LIST and (unit.expected_records or 0) >= 10
+            and any(f["role"] == "title" for f in unit.fields))
+
+page = olssigo.read(html, map=m, units=[u for u in olssigo.schema(m).units if steady(u)])
+```
+
+- **What is left out.** The units not chosen are not read: not in the verdict, `reasons` · `reason_kinds`, the
+  advice, `page.units`, `lists` · `single_records`, `signals`, `next_page` or the rows. A pager or headers of a list
+  not chosen are not read either.
+- **What they are still used for.** Whether the HTML came whole. When the units read find no record in plain HTML,
+  the page would be `needs_browser`; then — and only then — the SDK looks whether another unit of the map has a
+  record. If one does, the HTML came whole and the page is `stale`, as a read of every unit says. Nothing else of
+  them is used.
+- **A whole-page verdict** (`gone` · `unavailable` · `moved` · `blocked` for a 403 · 429 · 503) does not depend on
+  the units chosen.
+- **What `units` takes:** a list of `SchemaUnit`s, `UnitResult`s or list keys; a key given twice is read once. A
+  single string (`units="job_7f3a.list_0"`) or a dict is a `TypeError`; an empty list is a `ValueError` — there is
+  no read of nothing; to read every unit, leave `units` out.
+- **A key the map does not read** is a `ValueError` that names it. A unit turned off in the extension is not in
+  `schema(m).units` and cannot be chosen.
+- **Keys written down break.** `PageOptions(page, units=[…])` keeps a choice for one page (a call's `units=` wins over
+  it). A key belongs to one map: if it leaves the map — the unit is turned off in the extension, or a rescan or an
+  adopted rebuild makes a map without it — every `read()` of that page raises `ValueError` until the `PageOptions` is
+  changed. A rule over `schema(m)` chooses again from whatever the map has, so prefer it.
+- **Spare maps.** When the current map is `stale` for the units chosen, a spare is tried only if it has every one of
+  them, read with the same keys. A spare that lacks one is skipped — no other unit is read in its place. Which spare
+  fitted last is remembered for each choice apart.
+- **It changes nothing.** The map stays as it is and nothing is sent. Turning a unit off for good is done in the
+  extension. `rebuild()` does not follow it: it sends the units that do not read the page, or those you pass to its own
+  `units=`.
+- **`page.read_units`** — and `read_units` in the JSON — lists the keys read (`null` when every unit was). A result
+  kept and looked at later then says "not read", not "not there".
+
+`page.verdict_for(units)` and `page.records(list_key=…)` narrow a read after it is done, by what this read found
+(`records_now`, `fill_now`); `units=` chooses before reading, by what the scan found. They go together: choose with
+`schema(m)`, read, then keep by this read's numbers.
 
 ## What the verdict does not notice
 

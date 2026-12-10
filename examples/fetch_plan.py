@@ -14,6 +14,7 @@ import requests
 from olssigo import AdviceKind, FetchMode, Olssigo, RobotsState
 
 API_KEY = "olg_..."
+GROUP = "grp_city"                       # a group id from the console, or "default" — maps() loads only that group
 LAST = {}                                                      # site → when it was last asked
 
 
@@ -65,7 +66,7 @@ def read_page(olssigo, m, tab=None, sleep=time.sleep):
 
 if __name__ == "__main__":
     olssigo = Olssigo(api_key=API_KEY)
-    for m in olssigo.maps():
+    for m in olssigo.maps(group=GROUP):
         page = read_page(olssigo, m)
         if page is not None:
             print(m.alias or m.page_id, page.verdict, *(a.text for a in page.advice[:1]))

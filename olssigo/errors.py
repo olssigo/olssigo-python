@@ -96,12 +96,14 @@ class ServerMismatch(OlssigoError):
 
 class RescanRefused(OlssigoError):
     """A rebuild was not submitted. `reason` is an `olssigo.RebuildReason` (`status`, `other_page`, `interval`,
-    `limit`, `same_page`, `too_many_nodes`, `rescans_off`, `sdk_too_old`, `not_found`). `Olssigo.rebuild` returns
-    these as `skipped` instead."""
+    `not_broken`, `already_tried`, `blocked`, `map_changed`, `same_page`, `too_many_nodes`, `rescans_off`,
+    `sdk_too_old`, `not_found`); `retry_at` (UTC `datetime`) when it may be tried again, if known. `Olssigo.rebuild`
+    returns these as `skipped` instead."""
 
-    def __init__(self, message: str, reason: str) -> None:
+    def __init__(self, message: str, reason: str, retry_at: Any = None) -> None:
         super().__init__(message)
         self.reason = reason
+        self.retry_at = retry_at
 
 
 class NoCredits(OlssigoError):

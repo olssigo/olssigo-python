@@ -39,7 +39,7 @@ class Case(unittest.TestCase):
 
     def kit(self, **kw: Any) -> Olssigo:
         kit = gathered(Olssigo(KEY, base_url=self.server.url, cache=MemoryCache(), **kw), self.events)
-        kit.maps()
+        kit.maps(group="default")
         return kit
 
     def page_id(self, url: str) -> str:
@@ -140,7 +140,7 @@ class PG06OneCopy(Case):
                 kit.read(html_v1(), URL)
             self.assertEqual(made.call_count, 1)
             later(self, settings.SYNC_INTERVAL_SECONDS + 1)
-            kit.maps()                                    # a new snapshot
+            kit.maps(group="default")                                    # a new snapshot
             kit.read(html_v1(), URL)
             self.assertEqual(made.call_count, 2)
 
@@ -215,7 +215,7 @@ class PG09PagedByTheScript(Case):
         saved = "https://board.example/list?page=1"
         self.server.put(saved, body=map_v1())
         kit = self.kit()
-        (line,) = kit.maps()
+        (line,) = kit.maps(group="default")
         kinds = lambda p: [e.kind for e in p.events]  # noqa: E731
         two = kit.read(html_v1(), "https://board.example/list?page=2", map=line, page_no=2)
         self.assertNotIn("other_page", kinds(two))
@@ -233,7 +233,7 @@ class PG09PagedByTheScript(Case):
         self.assertNotEqual(kit.read(html_v1(), "https://board.example/list?page=2", page_no=2).verdict, "no_map")
         self.server.put("https://board.example/list?bbs=free&page=1", body=map_v1())
         later(self, settings.SYNC_INTERVAL_SECONDS + 1)
-        kit.maps()
+        kit.maps(group="default")
         self.assertEqual(kit.read(html_v1(), "https://board.example/list?page=2", page_no=2).verdict, "no_map")
 
 

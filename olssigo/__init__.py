@@ -13,14 +13,15 @@ The SDK never fetches and never runs a loop: your code fetches, stores and sched
 says whether the map still fits (`page.verdict`).
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from olssigo import errors  # noqa: E402
 
 __all__ = ["Olssigo", "PageOptions", "Thresholds", "FetchPlan", "Schema", "Page", "MapLine", "MapList", "Rebuild",
            "errors", "Event", "Advice", "MemoryCache", "DiskCache",
-           "Verdict", "EventKind", "RebuildStatus", "RebuildReason", "AutoReplace", "MapRole", "RobotsState",
-           "PagerKind", "LogLevel", "FetchMode", "UnitKind", "AdviceKind", "UnitPlace"]
+           "Verdict", "EventKind", "RebuildStatus", "RebuildReason", "RebuildUnit", "LeftOutReason",
+           "AutoReplace", "MapRole", "RobotsState", "PagerKind", "LogLevel", "FetchMode", "UnitKind", "AdviceKind",
+           "ReasonKind", "UnitPlace"]
 
 # Imported on first use, so `import olssigo` stays cheap.
 _LAZY = {"Olssigo": ("olssigo.client", "Olssigo"), "PageOptions": ("olssigo.options", "PageOptions"),
@@ -31,8 +32,9 @@ _LAZY = {"Olssigo": ("olssigo.client", "Olssigo"), "PageOptions": ("olssigo.opti
          "Event": ("olssigo.events", "Event"), "Advice": ("olssigo.advice", "Advice"),
          "MemoryCache": ("olssigo.cache", "MemoryCache"), "DiskCache": ("olssigo.cache", "DiskCache"),
          **{name: ("olssigo.constants", name) for name in ("Verdict", "EventKind", "RebuildStatus", "RebuildReason",
-                                                           "AutoReplace", "MapRole", "RobotsState", "PagerKind",
-                                                           "LogLevel", "FetchMode", "UnitKind", "AdviceKind")}}
+                                                           "RebuildUnit", "LeftOutReason", "AutoReplace", "MapRole",
+                                                           "RobotsState", "PagerKind", "LogLevel", "FetchMode",
+                                                           "UnitKind", "AdviceKind", "ReasonKind")}}
 
 
 def __getattr__(name: str):

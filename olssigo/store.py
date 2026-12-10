@@ -11,7 +11,7 @@ from olssigo.cache import DiskCache, MemoryCache
 from olssigo.page_key import is_page_key
 
 #: Cache layout version — a folder written by an incompatible layout is ignored, not misread.
-_LAYOUT = 2
+_LAYOUT = 3
 _SAFE_NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
 
 
@@ -79,6 +79,12 @@ class _Cache:
         if not isinstance(found, dict) or found.get("layout") != _LAYOUT or not isinstance(found.get("pages"), dict):
             return None
         return found if all(is_page_key(k) for k in found["pages"]) else None
+
+    def old_sync_files(self) -> Dict[str, Any]:
+        """The map files an older layout's sync state lists (map id → when written), so the cleanup still finds them."""
+        found = self._get(f"{self._account}/sync")
+        files = found.get("files") if isinstance(found, dict) and found.get("layout") != _LAYOUT else None
+        return {k: v for k, v in files.items() if isinstance(k, str)} if isinstance(files, dict) else {}
 
     def put_sync(self, state: Dict[str, Any]) -> None:
         self._put(f"{self._account}/sync", state)

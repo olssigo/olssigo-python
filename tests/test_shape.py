@@ -46,7 +46,7 @@ class Case(unittest.TestCase):
     def kit(self, **kw: Any) -> Olssigo:
         kw.setdefault("cache", MemoryCache())
         kit = gathered(Olssigo(KEY, base_url=self.server.url, **kw), self.events)
-        kit.maps()
+        kit.maps(group="default")
         return kit
 
     def page_id(self, url: str) -> str:
@@ -60,7 +60,7 @@ class SF01OneWay(Case):
         self.server.put(URL, body=map_v2(), extracted_at="2026-11-01T00:00:00Z", alias="Notices")
         current = self.server.put(URL, body=map_v1(), extracted_at="2026-11-02T00:00:00Z")
         kit = self.kit()
-        (line,) = kit.maps()
+        (line,) = kit.maps(group="default")
         want = current["meta"]["id"]
         for given in (line, self.page_id(URL), "Notices", want, URL):
             with self.subTest(given=given if isinstance(given, str) else "line"):
@@ -81,7 +81,7 @@ class SF02ReadWithoutUrl(Case):
     def test_SF02_the_pages_address(self) -> None:
         self.server.put(URL, body=map_v1(), alias="Notices")
         kit = self.kit()
-        (line,) = kit.maps()
+        (line,) = kit.maps(group="default")
         page = kit.read(html_v1(), map=line)
         self.assertEqual((page.verdict, page.url), ("ok", URL))
         other = self.kit(pages=[PageOptions("Notices", url=URL + "?mine=1")])
@@ -171,12 +171,12 @@ class SF06Cache(Case):
                     kit = Olssigo(KEY, base_url=self.server.url, cache=given)
                     self.assertIsInstance(kit.cache, DiskCache)
                     self.assertEqual(kit.cache.root, os.fspath(given))
-                    kit.maps()
+                    kit.maps(group="default")
                     self.assertTrue(os.path.isdir(os.path.join(os.fspath(given), "maps")))
         memory, mine = MemoryCache(), _Store()
         self.assertIs(Olssigo(KEY, cache=memory).cache, memory)
         kit = Olssigo(KEY, base_url=self.server.url, cache=mine)
-        kit.maps()
+        kit.maps(group="default")
         self.assertTrue(any(n.startswith("maps/") for n in mine.data))
         for wrong in (7, object(), ["folder"]):
             with self.subTest(wrong=wrong), self.assertRaises(TypeError):

@@ -6,6 +6,11 @@
 The SDK reads what is on in each map; turning a list on or off is done in the extension. When the same rule should
 hold for hundreds of pages ("lists with a title, enough rows, titles mostly filled"), write it once against the facts
 the map and the read give, and let it choose per page. The numbers below are examples — set your own.
+
+It chooses twice. Before reading, from the scan's numbers (`olssigo.schema(m)`): only those units are read
+(`read(units=…)`), so a part of the page you never use cannot make it `stale`. After reading, from this read's numbers
+(`page.units`): a unit chosen may hold too few rows this time. No list key is written down — a key belongs to one map,
+and a rescan or a unit turned off in the extension would break a list of keys.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import requests
 from olssigo import Olssigo, UnitKind, Verdict
 
 API_KEY = "olg_..."
+GROUP = "grp_city"                       # a group id from the console, or "default" — maps() loads only that group
 #: The condition — examples only.
 MIN_ROWS = 5                 # rows read this time
 MIN_TITLE_FILL = 0.8         # share of those rows with a title
@@ -45,16 +51,24 @@ def wanted(unit):
             and wide_enough(unit.place))
 
 
+def wanted_at_scan(unit):
+    """The same condition on the scan's numbers (`olssigo.schema(m)` — a `SchemaUnit`): a list with a title field,
+    enough records and wide enough when the page was scanned."""
+    return (unit.kind == UnitKind.LIST and (unit.expected_records or 0) >= MIN_ROWS
+            and any(f["role"] == "title" for f in unit.fields) and wide_enough(unit.place))
+
+
+def chosen(olssigo, m):
+    """Before reading: the units of this page's map to read — no request."""
+    return [unit for unit in olssigo.schema(m).units if wanted_at_scan(unit)]
+
+
 def tables(olssigo):
-    """Before reading: the tables the same condition will fill — a list with a title field, enough records and wide
-    enough at scan time, without columns that held one value everywhere or only small images."""
+    """Before reading: the tables the same condition will fill, without columns that held one value everywhere or only
+    small images."""
     out = []
-    for m in olssigo.maps():
-        for unit in olssigo.schema(m).units:
-            if unit.kind != UnitKind.LIST or (unit.expected_records or 0) < MIN_ROWS:
-                continue
-            if not any(f["role"] == "title" for f in unit.fields) or not wide_enough(unit.place):
-                continue
+    for m in olssigo.maps(group=GROUP):
+        for unit in chosen(olssigo, m):
             columns = [f["key"] for f in unit.fields
                        if f["same_in_all"] is not True and f["image_size"] not in SMALL_IMAGES]
             out.append((m.page_id, unit.list_key, columns))
@@ -72,11 +86,15 @@ def log(*what):
 
 
 def collect(olssigo, m):
-    """One page: keep the lists that meet the condition, and judge the page by those alone — a side list you do not
-    keep may break without making the page `stale`."""
+    """One page: read only the units chosen from the scan, keep those that meet the condition this time, and judge
+    the page by those alone. None when no unit met it at the scan — nothing to read."""
+    units = chosen(olssigo, m)
+    if not units:
+        log(m.alias or m.page_id, "no list meets the condition at the scan — nothing to read")
+        return None
     html = requests.get(m.url, timeout=30).text
-    page = olssigo.read(html, m.url, map=m)
-    kept = [unit for unit in page.units if wanted(unit)]
+    page = olssigo.read(html, m.url, map=m, units=units)   # the units not chosen are not read: no stale from them
+    kept = [unit for unit in page.units if wanted(unit)]   # this read's numbers — the scan's chose what to read
     verdict = page.verdict_for(kept)
     if verdict in (Verdict.OK, Verdict.DEGRADED):
         for unit in kept:
@@ -93,7 +111,7 @@ def make():
 
 
 def run(olssigo):
-    return [collect(olssigo, m) for m in olssigo.maps()]
+    return [collect(olssigo, m) for m in olssigo.maps(group=GROUP)]
 
 
 if __name__ == "__main__":

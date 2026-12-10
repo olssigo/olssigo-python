@@ -78,13 +78,19 @@ class Outcome:
     checked: bool = False
     unmatched_names: List[Any] = field(default_factory=list)
     candidate_hash: Optional[str] = None
+    #: a candidate that fixed only the units that did not read: key → `kept` · `repaired` · `unrepaired`; None for one
+    #: built whole
+    units: Optional[Dict[str, str]] = None
+    #: the fixes the check left out (key → `not_read` · `keys_lost`) — asked again with `without`, adopted with it
+    left_out: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {"status": self.status, "ticket": self.ticket.to_dict(),
                 "map_id": getattr(self.map, "id", None), "previous_map_id": self.previous_map_id,
                 "key_changes": self.key_changes, "reason": self.reason, "checked": self.checked,
                 "unmatched_names": list(self.unmatched_names),
-                "measured": _measured(self.map)}
+                "measured": _measured(self.map), "units": dict(self.units) if self.units is not None else None,
+                "left_out": dict(self.left_out)}
 
 
 def _measured(the_map: Any) -> Optional[str]:

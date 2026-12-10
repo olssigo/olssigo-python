@@ -4,15 +4,17 @@ alone."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from olssigo import engine
+from olssigo.clock import parse_utc, utc_text
 from olssigo.constants import FetchMode, PagerKind, RobotsState, UnitKind
 from olssigo.mapinfo import fetch_mode, hints, info, pages
 from olssigo.observe import baseline_of
 from olssigo.place import UnitPlace, unit_place
-from olssigo.reader import _header_column
+from olssigo.reader import _header_column, unrepaired_at
 from olssigo.signals import field_scan, roles_of
 
 __all__ = ["FetchPlan", "Schema", "SchemaUnit", "fetch_plan_of", "schema_of"]
@@ -95,8 +97,9 @@ class SchemaUnit:
     `records()`, in order — a unit with several sets, for layouts the page switches between, gives each row only its
     own set's fields, so `columns` holds them all), `expected_records` · `expected_boxes` (at scan time), `pager`
     (`PagerKind`), `has_headers` (a list with header places — `_list_title` and the like; single records: False),
-    `actions` (the keys of its buttons and links that are actions, not values) and `place` (`UnitPlace` — where it
-    was when the page was scanned, in that window; None in older maps).
+    `actions` (the keys of its buttons and links that are actions, not values), `place` (`UnitPlace` — where it
+    was when the page was scanned, in that window; None in older maps) and `unrepaired_at` (UTC `datetime` — when a
+    rebuild last could not fix it; None when none could not).
 
     Each field: `key` · `type` · `attr` · `many` · `pair`, and from the scan — `role` (`title` · `value` · `body`;
     None for the record's main link and in older maps), `fill_scan` (share of records with a value), `hidden_scan`
@@ -113,13 +116,15 @@ class SchemaUnit:
     has_headers: bool = False
     actions: Tuple[str, ...] = ()
     place: Optional[UnitPlace] = None
+    unrepaired_at: Optional[datetime] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {"list_key": self.list_key, "kind": self.kind.value, "name": self.name,
                 "fields": [dict(f) for f in self.fields], "columns": list(self.columns),
                 "expected_records": self.expected_records, "expected_boxes": self.expected_boxes,
                 "pager": self.pager.value if self.pager else None, "has_headers": self.has_headers,
-                "actions": list(self.actions), "place": self.place.to_dict() if self.place else None}
+                "actions": list(self.actions), "place": self.place.to_dict() if self.place else None,
+                "unrepaired_at": utc_text(self.unrepaired_at) if self.unrepaired_at else None}
 
 
 @dataclass(frozen=True)
@@ -219,5 +224,6 @@ def schema_of(raw: Mapping[str, Any], *, list_headers: bool = True, pagination: 
                                 expected_boxes=d.get("expected_boxes"), pager=pager,
                                 has_headers=_has_headers(unit),
                                 actions=tuple(dict.fromkeys(d.get("actions") or [])),
-                                place=unit_place([s.id for s in unit.sets], baselines, viewport)))
+                                place=unit_place([s.id for s in unit.sets], baselines, viewport),
+                                unrepaired_at=parse_utc(unrepaired_at([s.id for s in unit.sets], baselines))))
     return Schema(map_id=(raw.get("meta") or {}).get("id"), units=tuple(units))

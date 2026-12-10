@@ -17,19 +17,22 @@ import logging
 import os
 import pickle
 import threading
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Set, Tuple, TypeVar, Union, cast
+from datetime import datetime, timedelta
+from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, TypeVar,
+                    Union, cast)
 import urllib.parse
 
 from olssigo import settings
 from olssigo.cache import DiskCache
+from olssigo.clock import utc_now, utc_text
 from olssigo.constants import AutoReplace, LogLevel, Verdict
 from olssigo.errors import NoCredits, NoMap, ReadError, RescanRefused, RevertRefused, ServerUnavailable
 from olssigo.events import Event
-from olssigo.maps import Map, MapLike, _home, _identity, _Maps
+from olssigo.maps import Map, MapLike, _home, _identity, _keep_rebuild, _Maps
 from olssigo.options import PageOptions
-from olssigo.reader import Document, _node, newer_version, too_new, without_pagination
+from olssigo.reader import Document, _node, newer_version, only_units, too_new, unit_keys, without_pagination
 from olssigo.rebuilding import _Rebuilds
-from olssigo.results import NOT_OK, Page, Rebuild, no_map, page_of, rebuilt
+from olssigo.results import NOT_OK, LastRebuild, Page, Rebuild, no_map, page_of, rebuilt
 from olssigo.rescan import Ticket
 from olssigo.spares import choose_spare
 from olssigo.plan import FetchPlan, Schema
@@ -164,10 +167,31 @@ def _wait(value: Any) -> float:
     return seconds
 
 
+def _rebuild_every(value: Any, name: str = "rebuild_every") -> Optional[float]:
+    """Validate `rebuild_every` (or `retry_unrepaired_every` — `name`): a `timedelta` or seconds (0 or more); None
+    turns it off."""
+    if value is None:
+        return None
+    if isinstance(value, timedelta):
+        seconds = value.total_seconds()
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        seconds = float(value)
+    else:
+        raise TypeError(f"{name} is a timedelta or seconds (or None for off), not {type(value).__name__}")
+    if seconds < 0:
+        raise ValueError(f"{name} is 0 or more, not {value!r}")
+    return seconds
+
+
+def _retry_unrepaired_every(value: Any) -> Optional[float]:
+    return _rebuild_every(value, "retry_unrepaired_every")
+
+
 class Olssigo:
     """The Olssigo client: `read` what you fetched, `fetch_plan` · `schema` before you fetch, `rebuild` a map that
     stopped fitting. A page is given the same way everywhere (`map`): a line of `maps()`, a Page ID, an alias, a map id,
-    an address, or a map file (dict — for the calls that need no server).
+    an address, or a map file (dict — for the calls that need no server). All but a map file are found among the maps
+    `maps()` loaded.
 
     Args:
         api_key: Your API key (required; never read from the environment).
@@ -186,6 +210,13 @@ class Olssigo:
         auto_replace: Adopt a rebuilt map that passed the check — False (you adopt), True, or `"same_keys"`
             (only when every key carries over).
         wait: Seconds `rebuild` waits for the server; 0 submits and returns `pending`.
+        rebuild_every: The least time between two rebuilds of one page — a `timedelta` or seconds; a day by default,
+            None for off. Counted from the page's `last_rebuild`, which every machine gets with `maps()`; a rebuild
+            within it is `skipped` (`interval`) with no request. `rebuild(force=True)` passes it.
+        retry_unrepaired_every: How long before `rebuild` tries again units a rebuild could not fix
+            (`unrepaired_at`) — a `timedelta` or seconds; thirty days by default, None to try them only with
+            `force=True`. A page whose only units that do not read are such units is `skipped` (`already_tried`)
+            with no request.
         pages: `PageOptions` for single pages. A call's argument wins, then the page's `PageOptions`, then the
             defaults given here.
 
@@ -199,7 +230,10 @@ class Olssigo:
                  raise_on: Iterable[str] = settings.RAISE_ON, spares: bool = settings.SPARES,
                  pagination: bool = settings.PAGINATION, list_headers: bool = settings.LIST_HEADERS,
                  thresholds: Optional[Thresholds] = None, auto_replace: Any = settings.AUTO_REPLACE,
-                 wait: float = settings.RESCAN_WAIT_SECONDS, pages: Iterable[PageOptions] = ()) -> None:
+                 wait: float = settings.RESCAN_WAIT_SECONDS,
+                 rebuild_every: Any = timedelta(seconds=settings.REBUILD_EVERY_SECONDS),
+                 retry_unrepaired_every: Any = timedelta(seconds=settings.RETRY_UNREPAIRED_EVERY_SECONDS),
+                 pages: Iterable[PageOptions] = ()) -> None:
         if api_key is None or api_key == "":
             raise ValueError("api_key is required — make one in the console's API key page")
         if not isinstance(api_key, str):
@@ -217,6 +251,8 @@ class Olssigo:
         self.thresholds = thresholds_of(thresholds)
         self.auto_replace = _auto(auto_replace)
         self.wait = _wait(wait)
+        self.rebuild_every = _rebuild_every(rebuild_every)
+        self.retry_unrepaired_every = _retry_unrepaired_every(retry_unrepaired_every)
         self.pages = _page_options(pages)
         self._unmatched: Set[int] = set()          # PageOptions already warned about
         account = hashlib.sha256(f"{url}\n{api_key}".encode("utf-8")).hexdigest()[:20]
@@ -233,7 +269,8 @@ class Olssigo:
         self._given = dict(base_url=url, cache=cache, transport=transport, timeout=timeout, log_level=log_level,
                            raise_on=raise_on, spares=spares, pagination=pagination, list_headers=list_headers,
                            thresholds=thresholds, auto_replace=auto_replace,
-                           wait=wait, pages=pages)
+                           wait=wait, rebuild_every=rebuild_every, retry_unrepaired_every=retry_unrepaired_every,
+                           pages=pages)
 
     def __getstate__(self) -> Dict[str, Any]:
         """What another process needs: the settings, the cache and the loaded page list — locks, per-thread state and
@@ -268,7 +305,7 @@ class Olssigo:
              headers: Optional[Mapping[str, str]] = None, final_url: Optional[str] = None, rendered: bool = False,
              page_no: int = 1, map: Any = None, raise_on: Optional[Iterable[str]] = None,
              spares: Optional[bool] = None, pagination: Optional[bool] = None, list_headers: Optional[bool] = None,
-             thresholds: Optional[Thresholds] = None) -> Page:
+             thresholds: Optional[Thresholds] = None, units: Optional[Iterable[Any]] = None) -> Page:
         """Read `html` fetched from `url` with the map for that address (or `map`) and return a `Page`.
 
         Args:
@@ -279,16 +316,21 @@ class Olssigo:
                 but one covers `final_url`, that map reads it.
             rendered: The HTML came from a browser — its size is then compared with the map's rendered page.
             page_no: Page number in a paged list; from 2 on, record counts are not compared with the scan.
-            map: Read with this page's map instead of finding one by `url` — a line of `maps()`, a Page ID, an alias,
-                a map id, an address, or a map file (dict; no `PageOptions`). Without `url`, the page's address
-                (`PageOptions.url`, else the saved one). `url` or `map` is needed.
+            map: Read with this page's map instead of finding one among the loaded maps by `url` — a line of
+                `maps()`, a Page ID, an alias, a map id, an address, or a map file (dict; no `PageOptions`). Without
+                `url`, the page's address (`PageOptions.url`, else the saved one). `url` or `map` is needed.
             raise_on, spares, pagination, list_headers, thresholds: Override the defaults for this read.
+            units: Read only these units — their list keys, or `SchemaUnit`s of `olssigo.schema(map).units` (or
+                `UnitResult`s); the page's `PageOptions.units` when not given, else every unit. The others are not
+                read: not in the verdict, the reasons, the advice, `page.units` or the rows. The map is not changed.
+                A key the map does not read (a unit turned off in the extension is not one) raises `ValueError`.
 
-        No request is sent: the map comes from what `maps()` loaded (in this process, else in the cache folder).
-        A page whose map file is not loaded is `no_map` with a `map_not_loaded` event — call `maps()` with its
-        group. A `stale` map is retried with the page's spare maps. A page whose map is newer than this SDK reads
-        is read with a spare it reads, else `no_map` (a `map_too_new` event either way). Page problems are the
-        verdict, not exceptions, unless listed in `raise_on` (the exception's `result` is the `Page`).
+        No request is sent: the map is found among the maps `maps()` loaded (in this process, else in the cache
+        folder). A page not loaded is `no_map` — call `maps()` with its group or Page ID; one whose map file could
+        not be downloaded has a `map_not_loaded` event. A `stale` map is retried with the page's spare maps. A page
+        whose map is newer than this SDK reads is read with a spare it reads, else `no_map` (a `map_too_new` event
+        either way). Page problems are the verdict, not exceptions, unless listed in `raise_on` (the exception's
+        `result` is the `Page`).
 
         Raises:
             UnknownMapVersion (only for a map file you pass, `map=dict`), ValueError, TypeError.
@@ -300,6 +342,7 @@ class Olssigo:
         spares = None if spares is None else _flag(spares, "spares")
         pagination = None if pagination is None else _flag(pagination, "pagination")
         list_headers = None if list_headers is None else _flag(list_headers, "list_headers")
+        units = _units(units)
         with self._call() as events:
             if map is None:
                 the_map, why, candidates = self._lookup(cast(str, url), None)
@@ -316,42 +359,69 @@ class Olssigo:
             limits = _pick(thresholds, mine, "thresholds", self.thresholds)
             paged = _pick(pagination, mine, "pagination", self.pagination)
             heads = _pick(list_headers, mine, "list_headers", self.list_headers)
+            chosen = _pick(units, mine, "units", None)
+            read_units = list(chosen) if chosen is not None else None
             with self._call(the_map):
                 if the_map is None:
                     lost = [e for e in events if e.kind == "map_not_loaded"]
                     missing = "several" if len(candidates) > 1 else "not_loaded" if lost else "none"
-                    result, page = None, no_map(url, why, page_no, candidates, missing=missing,
-                                                group_id=(lost[-1].data or {}).get("group_id") if lost else None)
+                    result, page = None, no_map(url, why, page_no, candidates, missing=missing, read_units=read_units)
                 else:
                     result = self._read(html, the_map, url or "", use_spares,
                                         dict(status=status, headers=headers, final_url=final_url, page_no=page_no,
                                              rendered=rendered, thresholds=limits.to_dict() if limits else None,
                                              pagination=paged,
-                                             list_headers=heads))
+                                             list_headers=heads), chosen)
                     if result is None:                 # newer than this SDK reads, and no spare it reads
-                        page = no_map(url, too_new(newer_version(_raw(the_map))), page_no, missing="too_new")
+                        page = no_map(url, too_new(newer_version(_raw(the_map))), page_no, missing="too_new",
+                                      read_units=read_units)
                     else:
                         page = page_of(result, status=status, headers=headers, page_key=_identity(the_map)[1],
                                        page_id=_page_id(the_map), rendered=rendered, final_url=final_url,
-                                       hints=_advice_hints(the_map, url))
+                                       hints=_advice_hints(the_map, url), read_units=read_units)
             page["events"] = list(events)
         if page.verdict in raising:
             _raise(page, result, status=status, headers=headers, final_url=final_url)
         return page
 
     def _read(self, html: Union[str, bytes], the_map: MapLike, url: str, use_spares: bool,
-              kwargs: Dict[str, Any]) -> Any:
+              kwargs: Dict[str, Any], chosen: Optional[Tuple[str, ...]] = None) -> Any:
         """Read with the current map; on `stale`, try the spares (the last one that fit first). A current map newer
-        than this SDK reads is skipped for the spares it reads — None when there are none."""
+        than this SDK reads is skipped for the spares it reads — None when there are none. `chosen`: only these units
+        (list keys) — of the current map, else `ValueError`; a spare without all of them is not used."""
         from olssigo import reader
         key = the_map.page.key if isinstance(the_map, Map) else _identity(the_map)[1]
         current_id = the_map.id if isinstance(the_map, Map) else _identity(the_map)[0]
+        fit_key = key if chosen is None or not key else key + "\n" + "\n".join(sorted(chosen))
+        paged = bool(kwargs["pagination"])
 
-        def attempt(m: MapLike) -> Tuple[Any, List[Event]]:
-            seen: List[Event] = []
-            if not kwargs["pagination"]:
+        def shaped(m: MapLike) -> MapLike:
+            """The map as it is read: without its pagers, only the chosen units (`ValueError`: a unit it lacks)."""
+            if not paged:
                 m = self._unpaged(m)
-            return reader.read(html, m, url, check=False, on_event=seen.append, **kwargs), seen
+            return m if chosen is None else self._only(m, chosen, paged)
+
+        def usable(m: Optional[MapLike]) -> Optional[MapLike]:
+            """A spare as it is read, or None when it lacks a chosen unit — nothing else is read in its place."""
+            if m is None:
+                return None
+            try:
+                return shaped(m)
+            except ValueError:
+                return None
+
+        def attempt(m: MapLike, whole: MapLike) -> Tuple[Any, List[Event]]:
+            """Read with `m` — `whole` cut to the chosen units (or `whole` itself)."""
+            seen: List[Event] = []
+            return reader.read(html, m, url, check=False, on_event=seen.append, elsewhere=others(whole),
+                               **kwargs), seen
+
+        def others(whole: MapLike) -> Optional[Callable[[], Mapping[str, Any]]]:
+            """The units not chosen, for `needs_browser` only: whether the HTML came whole is a fact of the page."""
+            if chosen is None:
+                return None
+            raw = _raw(whole)
+            return lambda: only_units(raw, [k for k in unit_keys(raw) if k not in chosen])["extract"]
 
         def done(result: Any, seen: List[Event], map_id: Optional[str], role: str) -> Any:
             _used(result, map_id, role)
@@ -364,43 +434,47 @@ class Olssigo:
             readable = []
             for head in the_map.spares if use_spares else []:
                 spare = self._maps.spare_map(the_map, head["map_id"], head)
-                if spare is not None and newer_version(spare.raw) is None:
-                    spare_result, spare_seen = attempt(spare)
+                cut = usable(spare) if spare is not None and newer_version(spare.raw) is None else None
+                if spare is not None and cut is not None:
+                    spare_result, spare_seen = attempt(cut, spare)
                     readable.append(dict(head, verdict=spare_result["page"]["verdict"],
                                          _read=(spare, spare_result, spare_seen)))
             if not readable:
                 return None
-            chosen = choose_spare(readable) or readable[0]["map_id"]
-            spare, spare_result, spare_seen = next(t for t in readable if t["map_id"] == chosen)["_read"]
-            return self._spare_used(done, spare_result, spare_seen, the_map, spare)
-        remembered = self._fits.get(key) if key and use_spares else None
+            picked = choose_spare(readable) or readable[0]["map_id"]
+            spare, spare_result, spare_seen = next(t for t in readable if t["map_id"] == picked)["_read"]
+            return self._spare_used(done, spare_result, spare_seen, the_map, spare, fit_key)
+        current = shaped(the_map)                    # a unit the current map does not read: ValueError, nothing read
+        remembered = self._fits.get(fit_key) if fit_key and use_spares else None
         if remembered and remembered != current_id and isinstance(the_map, Map):
             spare = self._maps.spare_map(the_map, remembered)
-            if spare is not None:
-                result, seen = attempt(spare)
+            cut = usable(spare)
+            if spare is not None and cut is not None:
+                result, seen = attempt(cut, spare)
                 if result["page"]["verdict"] == "ok":
-                    return self._spare_used(done, result, seen, the_map, spare)
-            self._remember_fit(key, None)
-        result, seen = attempt(the_map)
+                    return self._spare_used(done, result, seen, the_map, spare, fit_key)
+            self._remember_fit(fit_key, None)
+        result, seen = attempt(current, the_map)
         if result["page"]["verdict"] != "stale":
             if use_spares:
-                self._remember_fit(key, None)
+                self._remember_fit(fit_key, None)
             return done(result, seen, current_id, "current")
         if isinstance(the_map, Map) and use_spares:
             tried = []
             for head in the_map.spares:
                 spare = self._maps.spare_map(the_map, head["map_id"], head)
-                if spare is None:
+                cut = usable(spare)
+                if spare is None or cut is None:
                     tried.append(dict(head, verdict=None))
                     continue
-                spare_result, spare_seen = attempt(spare)
+                spare_result, spare_seen = attempt(cut, spare)
                 tried.append(dict(head, verdict=spare_result["page"]["verdict"],
                                   _read=(spare, spare_result, spare_seen)))
-            chosen = choose_spare(tried)
-            if chosen is not None:
-                pick = next(t for t in tried if t["map_id"] == chosen)
+            picked = choose_spare(tried)
+            if picked is not None:
+                pick = next(t for t in tried if t["map_id"] == picked)
                 spare, spare_result, spare_seen = pick["_read"]
-                return self._spare_used(done, spare_result, spare_seen, the_map, spare)
+                return self._spare_used(done, spare_result, spare_seen, the_map, spare, fit_key)
         return done(result, seen, current_id, "current")
 
     def _unpaged(self, the_map: MapLike) -> MapLike:
@@ -415,8 +489,32 @@ class Olssigo:
                 copies[the_map.id] = found
         return found
 
-    def _spare_used(self, done: Callable[..., Any], result: Any, seen: List[Event], the_map: Map, spare: Map) -> Any:
-        self._remember_fit(the_map.page.key, spare.id)
+    def _only(self, the_map: MapLike, keys: Tuple[str, ...], paged: bool) -> MapLike:
+        """The map with only the units `keys` — made once per (map id, pagers, keys) in the loaded snapshot, like
+        `_unpaged`. `ValueError` when the map does not read one of them."""
+        cached = isinstance(the_map, Map) and bool(the_map.id)
+        slot = (the_map.id if isinstance(the_map, Map) else None, paged, tuple(sorted(keys)))
+        copies = self._maps.kit().cut if cached else {}
+        found = copies.get(slot)
+        if found is None or found[0] != (the_map.head if isinstance(the_map, Map) else None):
+            raw = _raw(the_map)
+            have = unit_keys(raw)
+            missing = [k for k in keys if k not in have]
+            if missing:
+                made: Any = missing[0]
+            else:
+                made = Map(only_units(raw, keys), the_map.head) if isinstance(the_map, Map) else only_units(raw, keys)
+            found = (the_map.head if isinstance(the_map, Map) else None, made)
+            if cached:
+                copies[slot] = found
+        if isinstance(found[1], str):
+            raise ValueError(f"units: {found[1]!r} is not a unit this map reads — pick from "
+                             "olssigo.schema(map).units (a unit turned off in the extension is not there)")
+        return found[1]
+
+    def _spare_used(self, done: Callable[..., Any], result: Any, seen: List[Event], the_map: Map, spare: Map,
+                    fit_key: Optional[str] = None) -> Any:
+        self._remember_fit(fit_key or the_map.page.key, spare.id)
         self._event("spare_used", the_map.id, (f"read with spare {spare.id}",),
                     data={"spare_map_id": spare.id, "current_map_id": the_map.id})
         return done(result, seen, spare.id, "spare")
@@ -434,7 +532,7 @@ class Olssigo:
     def fetch_plan(self, map: Any) -> Optional[FetchPlan]:
         """How to fetch the page — the map's fetch hints: `mode` (`FetchMode.HTTP` · `BROWSER` · `UNKNOWN`), what to
         wait for in a browser, the viewport and languages, the delay between requests, robots.txt, sign-in, proxy, bot
-        protection and the pager (`pages()` gives a numbered pager's addresses). None when no map covers it.
+        protection and the pager (`pages()` gives a numbered pager's addresses). None when no loaded map covers it.
 
         Measured once in the map maker's browser — from your address or region it may differ. The SDK never fetches
         with it. No request is sent.
@@ -451,8 +549,8 @@ class Olssigo:
     @_public
     def schema(self, map: Any) -> Optional[Schema]:
         """What reading with the page's map gives, before you read: per unit its key, kind, name, fields, the columns
-        of a row of `records()` (in order), the counts at scan time and the pager. None when no map covers it. No
-        request is sent."""
+        of a row of `records()` (in order), the counts at scan time and the pager. None when no loaded map covers it.
+        No request is sent."""
         from olssigo.plan import schema_of
         with self._call():
             the_map = self._usable(self._find(map)[0])
@@ -482,23 +580,26 @@ class Olssigo:
         return [json.loads(json.dumps(s.raw)) for s in spares if s is not None]
 
     @_public
-    def maps(self, *, group: Optional[str] = None) -> "MapList":
-        """Load your pages that have a map from the server and return them as a `MapList` of `MapLine`.
+    def maps(self, *, group: Optional[str] = None, page_ids: Optional[Sequence[str]] = None) -> "MapList":
+        """Load the maps of one group or of some pages from the server and return them as a `MapList` of `MapLine`.
+
+        Give one of the two: `group` — a group id from the console, or `"default"` — loads that group and its
+        subgroups; `page_ids` — a list of Page IDs — loads those pages. Nothing else is loaded: reads find a map only
+        among what was loaded, and a process may load several targets.
 
         Each line has `page_id` · `url` · `alias` · `page_key` · `map_id` · `job_id` · `extracted_at` · `group` ·
         `options`. `url` is the page's `PageOptions.url` when given, else its saved address.
 
-        The page list comes whole; map files (current and spare) only for `group` and its subgroups (a group id from
-        the console, or `"default"`; all pages when None), and only those not cached yet. The list is asked again
-        only after the interval the server gives (kept in the cache folder, so other processes sharing it wait too);
-        within it, nothing is sent but the missing map files. A page whose current map changed gets a
-        `map_refreshed` event in `.events`. An unknown group is a `ValueError`. With no answer from the server, or
-        when it asks to wait, the maps already loaded are used (`cached_maps` · `throttled`).
+        Map files (current and spare) are downloaded only when not cached yet. Calling `maps()` again asks the server
+        what changed, once the interval it gives has passed (kept in the cache folder, so other processes sharing it
+        wait too) — one request for every target loaded; within it, nothing is sent but the missing map files. A page
+        whose current map changed gets a `map_refreshed` event in `.events`. An unknown group is a `ValueError`. With
+        no answer from the server, or when it asks to wait, the maps already loaded are used (`cached_maps` ·
+        `throttled`).
         """
-        if group is not None and (not isinstance(group, str) or not group):
-            raise ValueError(f"group is a group id from the console or \"default\", not {group!r}")
+        target = _target(group, page_ids)
         with self._call() as events:
-            lines = self._maps.lines(group)
+            lines = self._maps.lines(target)
             out = MapList()
             for line, home in lines:
                 mine = self._options_of_line(line) or PageOptions(line.get("page_id") or line.get("page_key") or "?")
@@ -546,23 +647,48 @@ class Olssigo:
     # ── rebuilding a map ────────────────────────────────────────────────────────────────────────────────────────────
     @_public
     def rebuild(self, browser: Any, *, map: Any = None, url: Optional[str] = None, wait: Optional[float] = None,
-                auto_replace: Any = None) -> Rebuild:
+                auto_replace: Any = None, force: bool = False, units: Optional[Iterable[Any]] = None) -> Rebuild:
         """Rebuild the map of a page that no longer fits: capture, submit, wait, check, adopt. Returns a `Rebuild`.
 
         `browser` is a Playwright sync page or a Selenium driver on the page, or what `capture_script(map)` returned
-        in another browser. `map` names the page (else it is found by the address); pass `url` only when the browser
-        cannot tell it. Only the captured nodes, address, viewport and
-        scroll are sent — never the HTML. A rebuild that is not submitted is `skipped` with a reason, not an
-        exception. `wait` · `auto_replace` override the defaults for this call.
+        in another browser. `map` names the page (else it is found among the loaded maps by the address); pass `url`
+        only when the browser cannot tell it. Only the captured nodes, address, viewport and scroll are sent — never
+        the HTML. A rebuild that is not submitted is `skipped` with a reason, not an exception. `wait` ·
+        `auto_replace` override the defaults for this call.
+
+        First, the page's rebuild that is still open (`m.last_rebuild.id` — submitted by any process or machine, and
+        not yet adopted, declined, failed or expired) is taken up instead of a new one: one request for its state, no
+        credits (`result.resumed`). Still running, it is `pending` again; done, the candidate is checked on the page
+        captured now (a browser is captured only then) and adopted per `auto_replace`. So a loop that keeps no ticket
+        still gets the rebuild it paid for, while the candidate lives on the server (three days). This comes before
+        `rebuild_every` and `units`; only `force=True` skips it.
+
+        A page rebuilt within `rebuild_every` (its `last_rebuild`, from any machine) is `skipped` (`interval`, with
+        `retry_at`) before anything is captured or sent; `force=True` submits anyway.
+
+        The captured page is read with the map first, and only the units that do not read it are sent to be fixed —
+        the others stay as they are. Nothing is sent when every unit reads it (`not_broken` — even with `force`), when
+        it is a block screen (`blocked`), or when every unit that does not read was tried within
+        `retry_unrepaired_every` by a rebuild that could not fix it (`already_tried`, with `retry_at`; `force=True`
+        submits anyway).
+
+        `units` (list keys, `SchemaUnit`s or `UnitResult`s, as for `read`) chooses the units to rebuild yourself: they
+        are sent as they are, even when they read the page or were tried lately — the rest stay as they are. All of
+        them rebuilds the whole map. `rebuild_every` still holds, and a block screen is still not sent. A key the map
+        does not read raises `ValueError`.
         """
-        auto_replace = None if auto_replace is None else _auto(auto_replace)  # validate before any work
+        chosen = _units(units)                                          # validate before any work
+        auto_replace = None if auto_replace is None else _auto(auto_replace)
         wait = None if wait is None else _wait(wait)
+        if not isinstance(force, bool):
+            raise TypeError(f"force is True or False, not {type(force).__name__}")
         _server_side(map, "rebuild")
         with self._call() as events:
-            done = self._rebuild(browser, url, map, wait, auto_replace)
+            done = self._rebuild(browser, url, map, wait, auto_replace, force, chosen)
         return dataclasses.replace(done, events=tuple(events))
 
-    def _rebuild(self, page: Any, url: Optional[str], map: Any, wait: Optional[float], auto_replace: Any) -> Rebuild:
+    def _rebuild(self, page: Any, url: Optional[str], map: Any, wait: Optional[float], auto_replace: Any,
+                 force: bool, chosen: Optional[Tuple[str, ...]] = None) -> Rebuild:
         where = url or _address(page)
         if not where:
             raise ValueError("the page did not say its address — pass url=")
@@ -576,21 +702,65 @@ class Olssigo:
                 self._event("rescan_skipped", the_map.id, ("this page's map is newer than this SDK reads — upgrade "
                                                            "olssigo",), data={"reason": "sdk_too_old"})
             return Rebuild("skipped", reason="sdk_too_old", previous_map_id=the_map.id, page_id=_page_id(the_map))
+        if chosen is not None:
+            have = unit_keys(_raw(the_map))
+            missing = [k for k in chosen if k not in have]
+            if missing:
+                raise ValueError(f"units: {missing[0]!r} is not a unit this map reads — pick from "
+                                 "olssigo.schema(map).units (a unit turned off in the extension is not there)")
         mine = self._options_of_map(the_map)
         auto = _pick(auto_replace, mine, "auto_replace", self.auto_replace)
         budget = _pick(wait, mine, "wait", self.wait)
         with self._call(the_map):
-            captured = page if isinstance(page, Mapping) else self._capture(page, the_map)
             skipped: Dict[str, Any] = dict(previous_map_id=_identity(the_map)[0], page_id=_page_id(the_map))
+            if not force and isinstance(the_map, Map):
+                # the page's open rebuild (from any machine) first — before the interval, even with units= chosen
+                try:
+                    taken = self._rebuilds.resume(
+                        the_map, where, lambda: page if isinstance(page, Mapping) else self._capture(page, the_map),
+                        budget, auto_replace=_internal(auto))
+                except RescanRefused as err:
+                    return Rebuild("skipped", reason=err.reason, resumed=True, **skipped)
+                if taken is not None:
+                    return dataclasses.replace(rebuilt(taken), resumed=True)
+            every = _pick(None, mine, "rebuild_every", self.rebuild_every)
+            retry_at = None if force else self._not_before(the_map, every)
+            if retry_at is not None:
+                self._event("rescan_skipped", the_map.id if isinstance(the_map, Map) else None,
+                            ("this page was submitted for a rebuild within rebuild_every — next from "
+                             f"{utc_text(retry_at)}, or pass force=True",),
+                            data={"reason": "interval", "retry_at": utc_text(retry_at)})
+                return Rebuild("skipped", reason="interval", retry_at=retry_at, **skipped)
+            captured = page if isinstance(page, Mapping) else self._capture(page, the_map)
+            retry = _pick(None, mine, "retry_unrepaired_every", self.retry_unrepaired_every)
             try:
-                ticket = self._rebuilds.rescan(captured, the_map)
+                hold = None if force or every is None else (lambda: self._not_before(the_map, every))
+                ticket = self._rebuilds.rescan(captured, the_map, hold=hold, retry_every=retry, force=force,
+                                               chosen=chosen)
             except RescanRefused as err:
+                if err.reason == "interval" and every is not None:
+                    skipped["retry_at"] = utc_now() + timedelta(seconds=every)
+                if err.retry_at is not None:
+                    skipped["retry_at"] = err.retry_at
                 return Rebuild("skipped", reason=err.reason, **skipped)
             except NoCredits:
                 return Rebuild("skipped", reason="no_credits", **skipped)
             except ServerUnavailable:
                 return Rebuild("skipped", reason="server", **skipped)
             return rebuilt(self._rebuilds.rescan_result(ticket, budget, auto_replace=_internal(auto)))
+
+    def _not_before(self, the_map: MapLike, every: Optional[float]) -> Optional[datetime]:
+        """When the page may be rebuilt again, if that is still ahead: its `last_rebuild` plus `every` seconds. None
+        when the interval is off, the map has no page (a map file), the page was never rebuilt, or the time is past.
+        A `last_rebuild` ahead of this machine's clock does not hold a rebuild back (the clocks differ)."""
+        if every is None or not isinstance(the_map, Map):
+            return None
+        last = LastRebuild.of(self._maps.last_rebuild((the_map.head or {}).get("page_key")))
+        if last is None:
+            return None
+        now = utc_now()
+        until = last.at + timedelta(seconds=every)
+        return until if last.at <= now < until else None
 
     def _capture(self, page: Any, the_map: MapLike) -> Mapping[str, Any]:
         """Run the capture script via Playwright `evaluate` or Selenium `execute_script`."""
@@ -687,6 +857,8 @@ class Olssigo:
             with self._call(the_map):
                 back = self._rebuilds.revert(the_map)
         head = dict(back.head or {})
+        # the line `maps()` now holds: this machine may have written a later `last_rebuild` than the server's answer
+        head = _keep_rebuild({"last_rebuild": self._maps.last_rebuild(head.get("page_key"))}, head)
         mine = self._options_of_line(head) or PageOptions(head.get("page_id") or head.get("page_key") or "?")
         plain = _line_of(dict(head, map=dict(head.get("map") or {}, map_id=back.id)),
                          _home(self._maps.kit().tree, head.get("group_id")))
@@ -764,13 +936,10 @@ class Olssigo:
         return (found, "", []) if found is not None else (None, self._not_loaded(line), [])
 
     def _not_loaded(self, line: Mapping[str, Any]) -> str:
-        """The `map_not_loaded` event for a listed page whose map file `maps()` has not loaded; returns the reason.
-        `data.cause`: `download_failed` when `maps()` asked for it and did not get it, else `not_in_group`."""
+        """The `map_not_loaded` event for a loaded page whose map file is not in the cache — `maps()` asked for it and
+        did not get it (`data.cause` `download_failed`); returns the reason."""
         map_id = (line.get("map") or {}).get("map_id")
-        if map_id in self._maps.kit().failed:
-            cause, why = "download_failed", "this page's map file could not be downloaded — call maps() again"
-        else:
-            cause, why = "not_in_group", "this page's map is not loaded — call maps() with this page's group"
+        cause, why = "download_failed", "this page's map file could not be downloaded — call maps() again"
         self._emit(Event("map_not_loaded", map_id, (why,), data={"group_id": line.get("group_id"), "cause": cause},
                          page_id=line.get("page_id"), alias=line.get("alias")))
         return why
@@ -791,13 +960,16 @@ class Olssigo:
         found = (self._maps.spare_map(the_map, head["map_id"], head) for head in heads)
         return next((m for m in found if m is not None and newer_version(m.raw) is None), None)
 
-    def _warn_unmatched(self, state: Mapping[str, Any]) -> None:
-        """Warn once per `PageOptions` matching no page; only a warning, so a renamed alias never stops a scraper."""
-        if not self.pages:
+    def _warn_unmatched(self, state: Mapping[str, Any], target: str) -> None:
+        """Warn once per `PageOptions` matching no page, when `maps(page_ids=...)` loaded its Page ID and the server
+        has no map for it — other pages may sit in a group not loaded. Only a warning, so a scraper never stops."""
+        if not self.pages or target != "pages":
             return
+        asked = set(((state.get("targets") or {}).get("pages") or {}).get("ids") or ())
         lines = [ln for ln in (state.get("pages") or {}).values() if ln.get("map")]
         for mine in self.pages:
-            if id(mine) in self._unmatched or any(mine.page in (ln.get("page_id"), ln.get("alias")) for ln in lines):
+            if id(mine) in self._unmatched or mine.page not in asked or \
+                    any(mine.page in (ln.get("page_id"), ln.get("alias")) for ln in lines):
                 continue
             self._unmatched.add(id(mine))
             self._warning(f"olssigo: PageOptions({mine.page!r}) matches no page — check the alias or Page ID")
@@ -906,7 +1078,9 @@ class MapList(list):
 
 
 class MapLine(Document):
-    """A line of `maps()`: JSON like every SDK answer, plus `options`, the page's `PageOptions` (not in the JSON)."""
+    """A line of `maps()`: JSON like every SDK answer, plus `options`, the page's `PageOptions` (not in the JSON).
+    `last_rebuild` is None, or when the SDK last rebuilt the page from any machine (`.at`, a UTC `datetime`) —
+    `rebuild_every` counts from it."""
 
     @classmethod
     def of(cls, plain: Mapping[str, Any], options: PageOptions) -> "MapLine":
@@ -936,6 +1110,28 @@ def _page_options(pages: Any) -> Tuple[PageOptions, ...]:
     return given
 
 
+def _units(units: Any) -> Optional[Tuple[str, ...]]:
+    """`units=`: None (every unit), else the list keys to read — given as keys, `SchemaUnit`s or `UnitResult`s."""
+    if units is None:
+        return None
+    from olssigo.plan import SchemaUnit
+    from olssigo.results import UnitResult
+    if isinstance(units, (str, bytes, Mapping, SchemaUnit, UnitResult)) or not isinstance(units, Iterable):
+        raise TypeError("units is a list of list keys (or of olssigo.schema(map).units), "
+                        f"not {type(units).__name__}")
+    keys: List[str] = []
+    for u in units:
+        k = u.list_key if isinstance(u, (SchemaUnit, UnitResult)) else u
+        if not isinstance(k, str) or not k:
+            raise TypeError(f"units holds list keys (text), SchemaUnit or UnitResult — not {u!r}")
+        if k not in keys:
+            keys.append(k)
+    if not keys:
+        raise ValueError("units is empty — give the list keys to read (olssigo.schema(map).units), "
+                         "or leave it out to read every unit")
+    return tuple(keys)
+
+
 def _pick(given: Any, mine: Optional[PageOptions], name: str, default: Any) -> Any:
     """The call's value, else the page's `PageOptions` value, else the client default (None means "not set")."""
     if given is not None:
@@ -943,6 +1139,28 @@ def _pick(given: Any, mine: Optional[PageOptions], name: str, default: Any) -> A
     if mine is not None and getattr(mine, name) is not None:
         return getattr(mine, name)
     return default
+
+
+def _target(group: Any, page_ids: Any) -> Tuple[str, Any]:
+    """What `maps()` loads — ("group", id) or ("pages", Page IDs); a `ValueError` before anything is sent."""
+    if group is None and page_ids is None:
+        raise ValueError("maps() needs group= or page_ids= — a group id from the console (or \"default\"), or a list "
+                         "of Page IDs")
+    if group is not None and page_ids is not None:
+        raise ValueError("maps() takes group= or page_ids=, not both")
+    if group is not None:
+        if not isinstance(group, str) or not group:
+            raise ValueError(f"group is a group id from the console or \"default\", not {group!r}")
+        return ("group", group)
+    if isinstance(page_ids, (str, bytes, Mapping)) or not isinstance(page_ids, Iterable):
+        raise ValueError(f"page_ids is a list of Page IDs (pg_…), not {page_ids!r}")
+    ids = list(page_ids)
+    if not ids:
+        raise ValueError(f"page_ids is a list of Page IDs (pg_…), not {page_ids!r}")
+    for one in ids:
+        if not isinstance(one, str) or not _is_page_id(one):
+            raise ValueError(f"page_ids is a list of Page IDs (pg_…), not {one!r}")
+    return ("pages", tuple(dict.fromkeys(ids)))
 
 
 def _is_page_id(text: str) -> bool:
@@ -972,7 +1190,7 @@ def _line_of(line: Mapping[str, Any], group: Optional[str]) -> Dict[str, Any]:
     return {"url": line.get("url"), "page_id": line.get("page_id"), "page_key": line.get("page_key"),
             "map_id": head.get("map_id"),
             "job_id": head.get("job_id"), "alias": line.get("alias"), "extracted_at": head.get("extracted_at"),
-            "group": group}
+            "group": group, "last_rebuild": LastRebuild.of(line.get("last_rebuild"))}
 
 
 def _used(result: Any, map_id: Optional[str], role: str) -> Any:

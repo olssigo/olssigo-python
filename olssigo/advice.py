@@ -29,9 +29,8 @@ TEXT: Dict[str, str] = {
     "remove": "The page is gone. Remove it from your list.",
     "rescan": "The map no longer fits this page. Rescan it in the extension, or call rebuild().",
     "stop": "robots.txt now asks not to fetch this page. Stop fetching it.",
-    "scan": "No map covers this address. Scan the page in the extension.",
+    "scan": "No loaded map covers this address. Load its group or page with maps(), or scan the page in the extension.",
     "choose_map": "Several maps fit this address. Pass map= to choose one.",
-    "load_group": "This page's group is not loaded. Call maps(group=…) with its group.",
     "upgrade": "This map is newer than this SDK reads. Run pip install -U olssigo.",
 }
 
@@ -79,8 +78,8 @@ def challenge_marks(doc: Any) -> bool:
 def advise(verdict: str, reasons: Iterable[str] = (), *, status: Optional[int] = None,
            retry_after: Optional[float] = None, rendered: bool = False, marks: bool = False,
            vendors: Iterable[str] = (), new_vendors: Iterable[str] = (), hints: Optional[Mapping[str, Any]] = None,
-           final_url: Optional[str] = None, map_missing: Optional[str] = None, candidates: Iterable[str] = (),
-           group_id: Optional[str] = None) -> List[Advice]:
+           final_url: Optional[str] = None, map_missing: Optional[str] = None,
+           candidates: Iterable[str] = ()) -> List[Advice]:
     """What to try next, cheapest first. `hints` are the map's fetch hints (`viewport`, `locale`, `wait_for`, `delay`,
     `proxy` — the one set for the page, `sign_in`); `map_missing` why there is no map (`several`, `not_loaded`,
     `too_new`, `none`). `status` is part of the evidence but the reasons decide (`http 429` …)."""
@@ -104,8 +103,6 @@ def advise(verdict: str, reasons: Iterable[str] = (), *, status: Optional[int] =
     if verdict == "no_map":
         if map_missing == "several":
             return [one("choose_map", {"candidates": list(candidates)})]
-        if map_missing == "not_loaded":
-            return [one("load_group", {"group_id": group_id})]
         if map_missing == "too_new":
             return [one("upgrade")]
         return [one("scan")] if map_missing == "none" else []

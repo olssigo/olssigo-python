@@ -18,6 +18,7 @@ import sys
 from olssigo import EventKind, Olssigo, PageOptions
 
 API_KEY = "olg_..."
+GROUP = "grp_city"                       # a group id from the console, or "default" — maps() loads only that group
 #: Where a page's alerts go — yours, in the page's `extra`; the pages not named here go to the default.
 PAGES = [PageOptions("Notices", extra={"channel": "#board-team"})]
 DEFAULT_CHANNEL = "#scrapers"
@@ -63,7 +64,7 @@ def to_do(olssigo, page):
 if __name__ == "__main__":
     import requests
     olssigo = make()
-    for m in olssigo.maps():
+    for m in olssigo.maps(group=GROUP):
         page = olssigo.read(requests.get(m.url, timeout=30).text, m.url, map=m)
         for channel, kind, name in to_do(olssigo, page):
             send_alert(f"{channel} {kind} {name}")

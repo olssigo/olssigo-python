@@ -1,17 +1,30 @@
 """The verdict (is the map still right for this page?) and bot-protection evidence.
 
-Each unit gets one word, `blocked` > `stale` > `degraded` > `ok`, with its reasons; a page's word is the worst of its
-units'. Unknown values are never compared.
+Each unit gets one word, `blocked` > `stale` > `degraded` > `ok`, with its reasons and one `ReasonKind` per reason —
+made together here, never read back from the sentence; a page's word is the worst of its units'. Unknown values are
+never compared.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
+
+from olssigo.constants import ReasonKind as K
 
 ORDER = ("ok", "degraded", "stale", "blocked")
 BLOCKED_STATUS = (403, 429, 503)
 MAX_REASONS = 20
 KEY_CHARS = 40
+
+#: One reason: its kind and its sentence (the sentence is the rule table's).
+Reason = Tuple[K, str]
+
+
+class Judged(NamedTuple):
+    """One unit's verdict, its reasons (the rule table's sentences) and their kinds, in the same order."""
+    word: str
+    reasons: List[str]
+    kinds: List[K]
 
 #: Each vendor's evidence, as the browser extension uses it: script addresses, cookie prefixes, headers, page text.
 VENDORS: List[Dict[str, Any]] = [
@@ -113,7 +126,7 @@ def _count(v: Any) -> Optional[int]:
 
 
 def other_page(baseline: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
-               thresholds: Mapping[str, float], single: bool) -> List[str]:
+               thresholds: Mapping[str, float], single: bool) -> List[Reason]:
     """The `blocked` reason when the page read is not the map's page (a block, check, sign-in or maintenance screen),
     for a unit that already has a stale reason. ① The page shrank: its elements (body and below) against the map's
     size of the same kind — a rendered read against `rendered_elements` (`rendered_shrink_ratio`), a plain one against
@@ -127,57 +140,57 @@ def other_page(baseline: Mapping[str, Any], before: Mapping[str, Any], after: Ma
     size = _count(_get(before, "fetch", "rendered_elements" if rendered else "raw_elements"))
     if size is not None:
         ratio = thresholds["rendered_shrink_ratio" if rendered else "page_shrink_ratio"]
-        return [f"page elements {size} -> {elements}"] if elements < size * ratio else []
+        return [(K.PAGE_SHRANK, f"page elements {size} -> {elements}")] if elements < size * ratio else []
     records = _count(baseline.get("record_count"))
     if rendered and not single and records is not None and elements < records:
-        return [f"page elements {elements} < records {records}"]
+        return [(K.PAGE_SMALLER_THAN_RECORDS, f"page elements {elements} < records {records}")]
     return []
 
 
 def judge(baseline: Mapping[str, Any], observed: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
-          thresholds: Mapping[str, float], single: bool = False, counts: bool = True) -> Tuple[str, List[str]]:
-    """(verdict, reasons) for one unit. `counts=False` (page 2 and later) skips the record-count comparison, since a
-    last page has fewer records by nature; zero records, empty fields and shapes still count."""
+          thresholds: Mapping[str, float], single: bool = False, counts: bool = True) -> Judged:
+    """(verdict, reasons, kinds) for one unit. `counts=False` (page 2 and later) skips the record-count comparison,
+    since a last page has fewer records by nature; zero records, empty fields and shapes still count."""
     baseline = baseline or {}
     observed = observed or {}
-    stale: List[str] = []
-    degraded: List[str] = []
+    stale: List[Reason] = []
+    degraded: List[Reason] = []
 
     # stale
     if single:
         count = _num(observed.get("match_count"))
         if count is not None and count == 0 and _num(baseline.get("match_count")) != 0:
-            stale.append("record not found")
+            stale.append((K.RECORD_NOT_FOUND, "record not found"))
         elif count is not None and count >= 2:
-            stale.append(f"record matched {int(count)}")
+            stale.append((K.RECORD_MATCHED_MANY, f"record matched {int(count)}"))
     else:
         if _num(observed.get("list_count")) == 0 and _num(baseline.get("list_count")) != 0:
-            stale.append("no lists matched")
+            stale.append((K.NO_LISTS, "no lists matched"))
         count = _num(observed.get("record_count"))
         if count is not None and count == 0 and _num(baseline.get("record_count")) != 0:
-            stale.append("no records matched")
+            stale.append((K.NO_RECORDS, "no records matched"))
     if observed.get("all_empty") is True:
-        stale.append("every field empty")
+        stale.append((K.EVERY_FIELD_EMPTY, "every field empty"))
     b_fields = baseline.get("fields") or {}
     o_fields = observed.get("fields") or {}
     judged = [k for k, b in b_fields.items() if isinstance(b, Mapping) and (_rate(b) or 0) > 0 and _num(o_fields.get(k)) is not None]  # noqa: E501
     emptied = [k for k in judged if _num(o_fields[k]) >= 1.0]  # type: ignore[operator]
     if judged and emptied and len(emptied) / len(judged) >= thresholds["stale_field_share"]:
-        stale.append(f"{len(emptied)} of {len(judged)} fields empty")
+        stale.append((K.FIELDS_EMPTY, f"{len(emptied)} of {len(judged)} fields empty"))
     b_count = _num(baseline.get("match_count" if single else "record_count"))
     o_count = _num(observed.get("match_count" if single else "record_count"))
     b_hash, o_hash = baseline.get("structure_hash"), observed.get("structure_hash")
     shape_changed = isinstance(b_hash, str) and isinstance(o_hash, str) and b_hash != o_hash
     if not single and shape_changed and b_count is not None and o_count is not None and o_count < b_count:
-        stale.append("structure changed")
+        stale.append((K.STRUCTURE_CHANGED, "structure changed"))
 
     # degraded
     if counts and not single and b_count and o_count is not None and o_count > 0:
         ratio = o_count / b_count
         if ratio < thresholds["record_ratio_low"]:
-            degraded.append(f"records {int(b_count)} -> {int(o_count)}")
+            degraded.append((K.FEWER_RECORDS, f"records {int(b_count)} -> {int(o_count)}"))
         if shape_changed and ratio > thresholds["record_ratio_high"]:
-            degraded.append(f"more records {int(b_count)} -> {int(o_count)}")
+            degraded.append((K.MORE_RECORDS, f"more records {int(b_count)} -> {int(o_count)}"))
     shapes = observed.get("shapes") or {}
     same = observed.get("same_values") or {}
     for k, b in b_fields.items():
@@ -185,13 +198,13 @@ def judge(baseline: Mapping[str, Any], observed: Mapping[str, Any], before: Mapp
             continue
         miss = _num(o_fields.get(k))
         if field_emptied(_rate(b), miss, None if single else _num(observed.get("row_count")), thresholds):
-            degraded.append(f"field {_key(k)} miss {miss:.2f}")
+            degraded.append((K.FIELD_MISS, f"field {_key(k)} miss {miss:.2f}"))
         was, now = b.get("shape"), shapes.get(k)
         if isinstance(was, Mapping) and isinstance(now, Mapping):
             if any((part, was.get(part), now.get(part)) in _JUMPS for part in ("digits", "length")):
-                degraded.append(f"field {_key(k)} shape changed")
+                degraded.append((K.FIELD_SHAPE, f"field {_key(k)} shape changed"))
         if b.get("same_in_all") is False and same.get(k) is True:
-            degraded.append(f"field {_key(k)} same in all rows")
+            degraded.append((K.FIELD_SAME, f"field {_key(k)} same in all rows"))
     hashes = observed.get("hashes") or {}
     for group, word, field in (("headers", "header", "text_hash"), ("fields", "label", "label_hash"),
                                ("headings", "heading", "label_hash"), ("actions", "action", "label_hash")):
@@ -199,32 +212,32 @@ def judge(baseline: Mapping[str, Any], observed: Mapping[str, Any], before: Mapp
             was = b.get(field) if isinstance(b, Mapping) else None
             now = (hashes.get(group) or {}).get(k)
             if isinstance(was, str) and isinstance(now, str) and was != now:
-                degraded.append(f"{word} {_key(str(k))} changed")
+                degraded.append((K.TEXT_CHANGED, f"{word} {_key(str(k))} changed"))
     r_before, r_after = _get(before, "fetch", "js_rendered"), _get(after, "fetch", "js_rendered")
     if isinstance(r_before, bool) and isinstance(r_after, bool) and r_before != r_after:
-        degraded.append("rendering changed")
+        degraded.append((K.RENDERING_CHANGED, "rendering changed"))
     pagers = baseline.get("paginations") or {}
     if _num(observed.get("pagers_found")) == 0 and any(
             (_num(_get(p, "last_linked_page")) or 0) >= thresholds["pager_min_pages"] for p in pagers.values()):
-        degraded.append("pager gone")
+        degraded.append((K.PAGER_GONE, "pager gone"))
 
     # blocked
-    blocked: List[str] = []
+    blocked: List[Reason] = []
     if _get(after, "permission", "robots", "disallowed") is True and _get(before, "permission", "robots", "disallowed") is not True:  # noqa: E501
-        blocked.append("robots.txt now disallows")
+        blocked.append((K.ROBOTS, "robots.txt now disallows"))
     if _get(after, "identity", "session", "required") is True and _get(before, "identity", "session", "required") is not True:  # noqa: E501
-        blocked.append("sign-in now required")
+        blocked.append((K.SIGN_IN, "sign-in now required"))
     if stale and _get(after, "network", "antibot", "detected") is True and \
             _get(before, "network", "antibot", "detected") is not True:
-        blocked.append("bot protection appeared")
+        blocked.append((K.BOT_PROTECTION, "bot protection appeared"))
     blocked.extend(other_page(baseline, before, after, thresholds, single) if stale else [])
     status = _get(after, "fetch", "status")
     if status in BLOCKED_STATUS:
-        blocked.append(f"http {status}")
+        blocked.append((K.HTTP_STATUS, f"http {status}"))
 
     reasons = (blocked + stale + degraded)[:MAX_REASONS]
     word = "blocked" if blocked else "stale" if stale else "degraded" if degraded else "ok"
-    return word, reasons
+    return Judged(word, [text for _, text in reasons], [kind for kind, _ in reasons])
 
 
 def worst(words: Iterable[str]) -> str:

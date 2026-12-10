@@ -1,14 +1,21 @@
 """A fake Olssigo API for the client tests — the key-only `/v1/sdk/*` routes on a local thread.
 
 It keeps pages, their maps, groups and page → group relations in memory and answers:
-- `GET /v1/sdk/sync` — every page with its `group_id` and current map head (no file), and the group tree on the first
-  answer and when it changed; then what changed since the cursor (a new current map, a group or alias change,
-  `map: null` for a page whose maps were deleted); every answer says `sync_after_seconds`; past `sync_per_minute`
-  syncs in a minute, 429 with a `Retry-After` to the end of it;
+- `GET /v1/sdk/sync` — the first list of one target (`group=` — that group and its subgroups — or `pages=` — Page IDs,
+  `page_ids_max` at most; neither, both or an unknown group is 400, more Page IDs 422) with each page's `group_id` and
+  current map head (no file), and the group tree on the first answer and when it changed; then what changed in the
+  whole drawer since the cursor (a new current map, a group or alias change, `map: null` for a page whose maps were
+  deleted); every answer says `sync_after_seconds`; past `sync_per_minute` syncs in a minute, 429 with a `Retry-After`
+  to the end of it;
 - `POST /v1/sdk/maps/batch` — map files by job id (`maps` in the asked order · `missing` · `rest` past the byte limit),
   one map file by job id, 401 for a wrong key;
-- rescans: submit (one open rescan per page, a daily limit, credits), the rescan state with the candidate map and its
-  `candidate_hash`, adopt (409 `candidate_changed` when the hash is not the candidate's), decline, and revert.
+- rescans: submit (one open rescan per page, credits, `units` — the keys of the units that did not read: missing,
+  empty or not a unit the page's map reads is 422 `validation_failed` naming `units`), the rescan state with the
+  candidate map and its `candidate_hash`, adopt (409 `candidate_changed` when the hash is not the candidate's),
+  decline, and revert. A candidate is built whole when every unit the map reads is in `units`; else only those units
+  are fixed — a unit not in `units` stays as it was (`kept`), one in `units` whose key the built map has is taken from
+  it (`repaired`), and one it has not — or named in `without` (state: `?without=a,b`; adopt: the body) — stays as it
+  was with `unrepaired_at` (`unrepaired`). The state says which (`units`).
 
 Each page keeps up to `per_page` extractions; every line carries `spares` (the other live ones, newest first).
 Failures are injected per request (`fail`), or the whole server is stopped. Every `start()` points the SDK's cache
@@ -28,6 +35,7 @@ import json
 import math
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest import mock
 import urllib.parse
@@ -35,10 +43,15 @@ import uuid
 
 from olssigo import settings
 from olssigo.page_key import TOKEN_ALPHABET, TOKEN_CHARS, page_base
+from olssigo.reader import unit_keys
 
 _CACHES = tempfile.mkdtemp(prefix="olssigo-tests-")
 atexit.register(shutil.rmtree, _CACHES, True)
 logging.getLogger("olssigo").addHandler(logging.NullHandler())
+
+
+def _now_z() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def handle_of(url: str) -> str:
@@ -96,6 +109,8 @@ class FakeServer:
         self.sync_per_minute: Optional[int] = None
         self.minute_clock: Callable[[], float] = time.time
         self._sync_minute: Tuple[int, int] = (-1, 0)     # (minute, syncs in it)
+        #: sync — Page IDs one first list may name (more is 422)
+        self.page_ids_max = 100
         #: batch — job ids one request may name (more is 422) and the bytes of map files one answer carries (None: no
         #: limit; a file alone over it still comes)
         self.batch_maps_max = 100
@@ -111,7 +126,6 @@ class FakeServer:
         #: Builds the candidate map from (the request body, the page's current map file) on the first GET of a rescan
         #: — None leaves it queued until the test calls `finish_rescan`.
         self.rescan_builder: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Optional[Dict[str, Any]]]] = None
-        self.rescan_limit = 2                            # rebuilds a page may have — then 429 rescan_limit
         self.rescan_dedupe = True                        # same page while one is open or just finished → same id
         #: The account's switch "Allow the SDK to rebuild maps" (the API key page). The real default is off; the tests
         #: here are about rebuilding, so it starts on — False answers every write door 403 `rescans_off`.
@@ -309,7 +323,7 @@ class FakeServer:
             else:
                 body = json.loads(json.dumps(candidate))
                 body["meta"].update({"id": uuid.uuid4().hex, "cause": {"kind": "sdk_rescan", "job_id": r["job_id"]}})
-                r.update(status="done", map=body)
+                r.update(status="done", map=body, finished_at=_now_z())
             r["finished_seq"] = self.seq
 
     def adopted(self) -> List[str]:
@@ -416,11 +430,11 @@ class FakeServer:
                 wait = self._sync_wait()
                 if wait is not None:
                     return 429, {"Retry-After": str(wait)}, {"code": "rate_limited", "message": "Too many syncs."}
-                return self._sync(query.get("since"))
+                return self._sync(query.get("since"), query.get("group"), query.get("pages"))
             if path == "/v1/sdk/models":
                 return 200, {}, {"models": self.models}
             if path.startswith("/v1/sdk/rescans/"):
-                return self._rescan_state(path.rsplit("/", 1)[1])
+                return self._rescan_state(path.rsplit("/", 1)[1], query.get("without"))
             if path.startswith("/v1/sdk/maps/"):
                 body = self.bodies.get(path.rsplit("/", 1)[1])
                 return (200, {}, body) if body is not None else (404, {}, {"code": "not_found"})
@@ -429,7 +443,22 @@ class FakeServer:
     def _with_spares(self, line: Dict[str, Any]) -> Dict[str, Any]:
         out = dict(line)
         out["spares"] = self.spares_of(line["page_key"]) if line.get("map") else []
+        out.setdefault("last_rebuild", None)
         return out
+
+    def rebuilt_at(self, url: str, at: str, rescan_id: Optional[str] = None) -> None:
+        """The page was rebuilt at `at` (`…Z`) — by another machine, say: its line carries `last_rebuild` and is a
+        change, as the server does when a rebuild is accepted. Without `rescan_id`, a line written before the server
+        kept the id."""
+        key = url if url in self.pages else handle_of(url)
+        with self.lock:
+            self.pages[key]["last_rebuild"] = {"at": at, "id": rescan_id} if rescan_id else {"at": at}
+            self._changed(key)
+
+    def expire_rescan(self, rescan_id: str) -> None:
+        """The candidate's life is over: the server answers 404 for it."""
+        with self.lock:
+            self.rescans.pop(rescan_id, None)
 
     # ── write routes ──
     def _post(self, path: str, payload: Any) -> Tuple[int, Dict[str, str], Any]:
@@ -468,6 +497,15 @@ class FakeServer:
         if limit is not None and len(payload["nodes"]) > limit:
             return 422, {}, {"code": "node_limit_exceeded", "message": "This page has more elements than the model "
                                                                        "accepts."}
+        current = self._current_body(key)
+        units = payload.get("units")
+        if not isinstance(units, list) or not units or not all(isinstance(u, str) and u for u in units):
+            return 422, {}, {"code": "validation_failed", "message": "A rebuild names the units to fix.",
+                             "detail": {"field": "units"}}
+        unknown = [u for u in units if current is None or u not in unit_keys(current)]
+        if unknown:
+            return 422, {}, {"code": "validation_failed", "message": "Not a unit of this map.",
+                             "detail": {"field": "units", "unknown": unknown[:10]}}
         if self.same_page:
             return 429, {"Retry-After": "60"}, {"code": "same_page",
                                                    "message": ("This screen was rebuilt and not adopted — "
@@ -476,9 +514,6 @@ class FakeServer:
             for r in self.rescans.values():
                 if r["page_key"] == key and (r["status"] in ("queued", "running") or r.get("finished_seq") == self.seq):
                     return 202, {}, {"id": r["id"], "status": r["status"], "deduped": True}
-        today = [r for r in self.rescans.values() if r["page_key"] == key]
-        if len(today) >= self.rescan_limit:
-            return 429, {}, {"code": "rescan_limit", "message": "Daily rescan limit for this page."}
         if self.credits is not None and self.credits <= 0:
             return 402, {}, {"code": "no_credits", "message": "Not enough credits."}
         if self.credits is not None:
@@ -486,13 +521,66 @@ class FakeServer:
         self.credits_spent += 1
         rid = "rsc_" + uuid.uuid4().hex[:16]
         self.rescans[rid] = {"id": rid, "status": "queued", "page_key": key, "map_id": payload["map_id"],
-                             "job_id": uuid.uuid4().hex, "body": payload, "map": None}
+                             "job_id": uuid.uuid4().hex, "body": payload, "map": None,
+                             "units": list(dict.fromkeys(units)), "previous": json.loads(json.dumps(current))}
+        # the server writes when the page was rebuilt and sends the line as a change (not for a deduped answer)
+        self.pages[key]["last_rebuild"] = {"at": datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+                                           .replace("+00:00", "Z"), "id": rid}
+        self._changed(key)
         return 202, {}, {"id": rid, "status": "queued", "deduped": False}
 
-    def _rescan_state(self, rid: str) -> Tuple[int, Dict[str, str], Any]:
+    def _current_body(self, key: str) -> Optional[Dict[str, Any]]:
+        line = self.pages.get(key) or {}
+        return self.bodies.get(line["map"]["job_id"]) if line.get("map") else None
+
+    def _built(self, r: Dict[str, Any],
+               without: Tuple[str, ...] = ()) -> Tuple[Dict[str, Any], Optional[Dict[str, str]]]:
+        """The candidate as the server assembles it from the built map (`r["map"]`) and the previous map, and its
+        unit marks (None when built whole)."""
+        draft, previous = r["map"], r.get("previous")
+        units = r.get("units") or []
+        if previous is None or set(unit_keys(previous)) <= set(units) and not without:
+            return draft, None
+        out = json.loads(json.dumps(draft))
+        out["extract"] = {"lists": [], "records": []}
+        bases: Dict[str, Any] = {}
+        out["meta"]["baseline"] = dict(out["meta"].get("baseline") or {}, units=bases)
+        marks: Dict[str, str] = {}
+        at = r.get("finished_at") or "2026-12-01T00:00:00.000Z"
+        new = {"lists": {lst.get("key"): lst for lst in (draft.get("extract") or {}).get("lists") or []},
+               "records": {rec.get("key"): rec for rec in (draft.get("extract") or {}).get("records") or []}}
+        readable = set(unit_keys(previous))
+        for part, ids in (("lists", lambda e: [st["set_id"] for st in e.get("sets") or []]),
+                          ("records", lambda e: [e["record_id"]])):
+            for old in (previous.get("extract") or {}).get(part) or []:
+                k = old.get("key")
+                old_bases = (previous["meta"].get("baseline") or {}).get("units") or {}
+                if k in readable and k in units and k in new[part] and k not in without:
+                    fixed = new[part][k]
+                    out["extract"][part].append(json.loads(json.dumps(fixed)))
+                    for i in ids(fixed):
+                        bases[i] = json.loads(json.dumps(((draft["meta"].get("baseline") or {}).get("units") or {})
+                                                         .get(i) or {}))
+                    marks[k] = "repaired"
+                    continue
+                out["extract"][part].append(json.loads(json.dumps(old)))
+                for i in ids(old):
+                    base = dict(old_bases.get(i) or {})
+                    base.pop("unrepaired_at", None)
+                    if k in units:
+                        base["unrepaired_at"] = at
+                    bases[i] = base
+                if k in readable:
+                    marks[k] = "unrepaired" if k in units else "kept"
+        return out, marks
+
+    def _rescan_state(self, rid: str, without: Optional[str] = None) -> Tuple[int, Dict[str, str], Any]:
         r = self.rescans.get(rid)
         if r is None:
             return 404, {}, {"code": "not_found"}
+        left = tuple(k for k in (without or "").split(",") if k)
+        if without is not None and (not left or any(k not in (r.get("units") or []) for k in left)):
+            return 422, {}, {"code": "validation_failed", "detail": {"field": "without"}}
         if r["status"] == "queued" and self.rescan_builder is not None:
             line = self.pages[r["page_key"]]
             current = self.bodies[line["map"]["job_id"]] if line.get("map") else None
@@ -502,11 +590,14 @@ class FakeServer:
             else:
                 body = json.loads(json.dumps(built))
                 body["meta"].update({"id": uuid.uuid4().hex, "cause": {"kind": "sdk_rescan", "job_id": r["job_id"]}})
-                r.update(status="done", map=body)
+                r.update(status="done", map=body, finished_at=_now_z())
         answer = {"id": rid, "status": r["status"], "page_key": r["page_key"], "previous_map_id": r["map_id"],
-                  "map": r["map"]}
+                  "map": r["map"], "units": None, "declined": bool(r.get("declined"))}
         if r["map"] is not None:
-            answer["candidate_hash"] = self.hash_of(r["map"])
+            built, marks = self._built(r, left)
+            if left and marks is None:
+                return 422, {}, {"code": "validation_failed", "detail": {"field": "without"}}
+            answer.update(map=built, units=marks, candidate_hash=self.hash_of(built))
             self.served_hashes.append(answer["candidate_hash"])
         return 200, {}, answer
 
@@ -524,11 +615,13 @@ class FakeServer:
         wanted = payload.get("candidate_hash")
         if wanted is not None and self.candidate_changes:
             self._swap_candidate(r, self.candidate_changes.pop(0))       # edited between the check and this adopt
-        if wanted is not None and wanted != self.hash_of(r["map"]):
+        left = tuple(payload.get("without") or ())
+        built, _marks = self._built(r, left)
+        if wanted is not None and wanted != self.hash_of(built):
             return 409, {}, {"code": "candidate_changed", "message": "The candidate is not the one you checked."}
         if "measurements" in payload:
             return 422, {}, {"code": "validation_failed", "message": "The server measures the candidate."}
-        body = json.loads(json.dumps(r["map"]))                          # the candidate as the server measured it
+        body = json.loads(json.dumps(built))                             # the candidate as the server measured it
         body["meta"].setdefault("measured", "none")
         line = self.pages[r["page_key"]]
         at = self._later(r["page_key"])
@@ -603,10 +696,35 @@ class FakeServer:
         self._sync_minute = (int(now // 60), count)
         return math.ceil(60 - now % 60) if count > self.sync_per_minute else None
 
-    def _sync(self, since: Optional[str]) -> Tuple[int, Dict[str, str], Any]:
-        """`GET /v1/sdk/sync` — the pages with their group and current map head; then what changed (a new current
-        map · only the group or alias · deleted: `map: null`). The group tree on the first answer and when its revision
-        changed. Cut at `page_size` lines; `sync_after_seconds` on every answer."""
+    def _scope(self, group: str) -> Optional[set]:
+        """The group (`default` too) and its subgroups; None when there is no such group."""
+        ids = {g["id"] for g in self.groups}
+        wanted = DEFAULT_GROUP if group in ("default", DEFAULT_GROUP) else group
+        if wanted not in ids:
+            return None
+        found, todo = {wanted}, [wanted]
+        while todo:
+            parent = todo.pop()
+            for g in self.groups:
+                if g["parent_id"] == parent and g["id"] not in found:
+                    found.add(g["id"])
+                    todo.append(g["id"])
+        return found
+
+    def first_lists(self) -> List[Dict[str, str]]:
+        """The target (`group` or `pages`) of every first-list request, in order."""
+        return [{k: v for k, v in r.query.items() if k in ("group", "pages")} for r in self.seen("/v1/sdk/sync")
+                if "group" in r.query or "pages" in r.query]
+
+    def change_syncs(self) -> int:
+        """Change requests (`since` a change cursor, no target)."""
+        return len([r for r in self.seen("/v1/sdk/sync") if "group" not in r.query and "pages" not in r.query])
+
+    def _sync(self, since: Optional[str], group: Optional[str] = None,
+              pages: Optional[str] = None) -> Tuple[int, Dict[str, str], Any]:
+        """`GET /v1/sdk/sync` — a target's pages with their group and current map head; then what changed in the whole
+        drawer (a new current map · only the group or alias · deleted: `map: null`). The group tree on the first answer
+        and when its revision changed. Cut at `page_size` lines; `sync_after_seconds` on every answer."""
         tree = {"revision": self.rev, "groups": [dict(g) for g in self.groups]}
         if not since:
             started, offset, rev, first = self.seq, 0, self.rev, True
@@ -617,7 +735,16 @@ class FakeServer:
             first = pieces[0] == "page"
             started, offset, rev = int(pieces[2]), int(pieces[3]), int(pieces[4])
         if first:
-            keys = sorted((k for k, ln in self.pages.items() if ln["map"] is not None),
+            ids = [p for p in (pages or "").split(",") if p.strip()]
+            if (group is None) == (not ids):
+                return 400, {}, {"code": "bad_request"}
+            if len(set(ids)) > self.page_ids_max:
+                return 422, {}, {"code": "validation_failed"}
+            scope = self._scope(group) if group is not None else None
+            if group is not None and scope is None:
+                return 400, {}, {"code": "bad_request"}
+            keys = sorted((k for k, ln in self.pages.items() if ln["map"] is not None
+                           and (scope is None or self._home(k) in scope) and (not ids or ln["page_id"] in ids)),
                           key=lambda k: (self.pages[k]["map"]["extracted_at"], k), reverse=True)[offset:]
         else:
             moved = {k: seq for k, seq in self.member_changes.items() if seq > started}
@@ -642,10 +769,11 @@ class FakeServer:
         return 200, {}, answer
 
 
-#: Where the SDK waits (`sleep`) and reads the clock (`time` · `monotonic`).
+#: Where the SDK waits (`sleep`) and reads the clock (`time` · `monotonic` · the UTC time it gives out).
 WAITS = ("olssigo.wire.sleep", "olssigo.rebuilding.sleep")
 CLOCKS = {"time": ("olssigo.maps.time", "olssigo.wire.time"),
-          "monotonic": ("olssigo.wire.monotonic", "olssigo.rebuilding.monotonic")}
+          "monotonic": ("olssigo.wire.monotonic",)}
+UTC_CLOCKS = ("olssigo.client.utc_now", "olssigo.rebuilding.utc_now")
 
 
 def no_sleep(case: Any) -> mock.MagicMock:
@@ -667,3 +795,8 @@ def later(case: Any, seconds: float) -> None:
             patcher = mock.patch(target, return_value=now)
             patcher.start()
             case.addCleanup(patcher.stop)
+    utc = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    for target in UTC_CLOCKS:
+        patcher = mock.patch(target, return_value=utc)
+        patcher.start()
+        case.addCleanup(patcher.stop)

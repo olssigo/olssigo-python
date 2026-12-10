@@ -5,9 +5,10 @@ The result converts to plain JSON (`to_dict()`, `to_json()`).
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union, cast
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union, cast
 
 from olssigo import engine, page_key, response, settings
+from olssigo.clock import parse_utc, utc_text
 from olssigo.advice import challenge_marks
 from olssigo.errors import (MapStale, NeedsBrowser, PageBlocked, PageGone, PageMoved, PageUnavailable,
                             UnknownMapVersion)
@@ -160,6 +161,49 @@ def without_pagination(raw: Mapping[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _found_in(page: Any, extract: Mapping[str, Any]) -> bool:
+    """Whether any unit of `extract` finds a record on the page — only asked whether the HTML came whole."""
+    for unit in engine.units_of(extract):
+        if unit.sets and engine.table_result(page, engine.run_unit(page, unit)).get("error_kind") not in _NOTHING:
+            return True
+    return False
+
+
+def unit_keys(raw: Mapping[str, Any]) -> List[str]:
+    """The list keys of the units the map reads, in its order — a unit turned off in the extension, one with nothing to
+    run (no record selector or no field left on) or one without a key is not one."""
+    return [u.key for u in engine.units_of(raw.get("extract") or {}) if u.sets and isinstance(u.key, str) and u.key]
+
+
+def unrepaired_at(set_ids: Iterable[Any], baselines: Mapping[str, Any]) -> Optional[str]:
+    """When a rebuild last could not fix this unit (`unrepaired_at` of its sets' baselines — the latest, `…Z`), or
+    None. It changes no verdict."""
+    marks = [parse_utc(b.get("unrepaired_at")) for b in (baselines.get(i) for i in set_ids) if isinstance(b, Mapping)]
+    found = [m for m in marks if m is not None]
+    return utc_text(max(found)) if found else None
+
+
+def only_units(raw: Mapping[str, Any], keys: Iterable[str]) -> Dict[str, Any]:
+    """A copy of the map with only the units `keys` (list keys): its other lists and single records, and their
+    baselines (`meta.baseline.units.<set>`), dropped — so the verdict, reasons, advice, rows and pagers come from
+    those units alone. The map itself is left as it is; a key it does not have is simply not there."""
+    keep = set(keys)
+    out = dict(raw)
+    extract = dict(raw.get("extract") or {})
+    lists = [lst for lst in extract.get("lists") or [] if isinstance(lst, Mapping) and lst.get("key") in keep]
+    records = [rec for rec in extract.get("records") or [] if isinstance(rec, Mapping) and rec.get("key") in keep]
+    extract["lists"], extract["records"] = lists, records
+    out["extract"] = extract
+    ids = {s.get("set_id") for lst in lists for s in lst.get("sets") or [] if isinstance(s, Mapping)}
+    ids |= {rec.get("record_id") for rec in records}
+    meta = raw.get("meta") or {}
+    baseline = meta.get("baseline") if isinstance(meta, Mapping) else None
+    if isinstance(baseline, Mapping) and isinstance(baseline.get("units"), Mapping):
+        units = {k: b for k, b in baseline["units"].items() if k in ids}
+        out["meta"] = dict(meta, baseline=dict(baseline, units=units))
+    return out
+
+
 def _unit_name(run: engine.Run, headers: bool = True) -> Optional[str]:
     for s in run.unit.sets:
         if s.raw.get("renamed") and s.raw.get("name"):
@@ -207,7 +251,8 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
          headers: Optional[Mapping[str, str]] = None, final_url: Optional[str] = None, page_no: int = 1,
          rendered: bool = False, check: bool = True,
          on_event: Optional[Handler] = None, thresholds: Optional[Mapping[str, float]] = None,
-         pagination: bool = True, list_headers: bool = True) -> Result:
+         pagination: bool = True, list_headers: bool = True,
+         elsewhere: Optional[Callable[[], Mapping[str, Any]]] = None) -> Result:
     """Read `html` (fetched from `url`) with `the_map`.
 
     - `html`: text or bytes (decoded by BOM, then the Content-Type charset, `<meta charset>`, the map's charset, UTF-8).
@@ -223,6 +268,9 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
     - `pagination=False`: read without the map's pagers (no `pagination`, no "pager gone"); `list_headers=False`: leave
       the list headers out of the result (the verdict and the rows are the same). Both are named in `read_without`.
     - From `page_no` 2 on, an address on the map page's base (host and path) is the same page — no `other_page`.
+    - `elsewhere`: for a map cut to some units — gives the `extract` of the units left out. Asked only when the units
+      read find no record anywhere and that alone would make the page `needs_browser`: a record in one of them
+      means the HTML came whole. Nothing else of them is read.
     """
     raw = _raw_map(the_map)
     _check_version(raw)
@@ -247,6 +295,10 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
         units.read_without.append("list_headers")
     verdict = response_word or worst(units.words)
     needs_browser = not rendered and units.needs_browser(scripts)
+    if needs_browser and elsewhere is not None and units.nothing_everywhere and False not in units.raw_flags \
+            and _found_in(page, elsewhere()):
+        units.nothing_everywhere = False             # a unit not read has records: the HTML came whole
+        needs_browser = units.needs_browser(scripts)
     mine = response.map_address(map_page.get("key"), map_page.get("url"))
     same = page_key.fits(mine, page.url) if mine else None
     if same is False and page_no >= 2 and page_key.page_base(mine) == page_key.page_base(page.url):
@@ -326,7 +378,7 @@ class _Units:
         run = engine.run_unit(self.page, unit)
         table = engine.table_result(self.page, run)
         single = unit.kind == "record"
-        word, unit_reasons, unit_bases, unit_counts = self._judge(unit, run, table, single)
+        word, unit_reasons, unit_kinds, unit_bases, unit_counts = self._judge(unit, run, table, single)
         self.words.append(word)
         if table.get("error_kind") not in _NOTHING:
             self.nothing_everywhere = False
@@ -342,21 +394,24 @@ class _Units:
         signals = unit_signals([s.raw for s in unit.sets], unit_bases, unit_counts, table, rows, single)
         self.roles[unit.key] = roles_of(unit.sets)
         self.places[unit.key] = unit_place([s.id for s in unit.sets], self.baselines, self.viewport)
+        marked = unrepaired_at([s.id for s in unit.sets], self.baselines)
         if single:
             values = {f["key"]: rows[0].get(f["key"]) for f in unit.sets[0].fields} if rows else None
             self.records.append({"key": unit.key, "name": _unit_name(run, self.headers), "verdict": word,
-                                 "reasons": unit_reasons,
+                                 "reasons": unit_reasons, "reason_kinds": unit_kinds, "unrepaired_at": marked,
                                  "row": {"fields": values, "actions": (table.get("row_actions") or [[]])[0]}
                                  if rows else None,
                                  "signals": signals})
             return
-        self._list(unit, run, table, rows, word, unit_reasons, signals)
+        self._list(unit, run, table, rows, word, unit_reasons, unit_kinds, signals, marked)
 
     def _judge(self, unit: Any, run: Any, table: Mapping[str, Any],
-               single: bool) -> Tuple[str, List[str], List[Dict[str, Any]], List[Optional[int]]]:
-        """Judge each set against its own baseline: (word, reasons, baselines, counts)."""
+               single: bool) -> Tuple[str, List[str], List[str], List[Dict[str, Any]], List[Optional[int]]]:
+        """Judge each set against its own baseline: (word, reasons, their kinds, baselines, counts). A response word
+        (`gone` · `unavailable` · `moved`) gives its reasons with no kinds — the verdict says it."""
         unit_words: List[str] = []
         unit_reasons: List[str] = []
+        unit_kinds: List[str] = []
         unit_bases: List[Dict[str, Any]] = []
         unit_counts: List[Optional[int]] = []
         for s in unit.sets:
@@ -366,21 +421,25 @@ class _Units:
             unit_bases.append(base)
             unit_counts.append(obs.get("match_count" if single else "record_count"))
             if self.response_word:
-                word, reasons = self.response_word, self.response_reasons
+                word = self.response_word
+                unit_reasons.extend(r for r in self.response_reasons if r not in unit_reasons)
             else:
-                word, reasons = judge(base, obs, self.map_page, self.after, self.limits, single,
-                                      counts=self.page_no < 2)
+                word, reasons, kinds = judge(base, obs, self.map_page, self.after, self.limits, single,
+                                             counts=self.page_no < 2)
+                for reason, kind in zip(reasons, kinds, strict=True):
+                    if reason not in unit_reasons:
+                        unit_reasons.append(reason)
+                        unit_kinds.append(kind.value)
             unit_words.append(word)
-            unit_reasons.extend(r for r in reasons if r not in unit_reasons)
             access: Any = self.unit_access.get(s.id) if isinstance(self.unit_access.get(s.id), Mapping) else {}
             self.raw_flags.append(access.get("in_raw_html"))
             self.empty_scopes.append(not single and (obs.get("list_count") or 0) > 0 and obs.get("record_count") == 0)
             if base.get("match_count" if single else "record_count") != 0:
                 self.baseline_had_records = True
-        return self.response_word or worst(unit_words), unit_reasons, unit_bases, unit_counts
+        return self.response_word or worst(unit_words), unit_reasons, unit_kinds, unit_bases, unit_counts
 
     def _list(self, unit: Any, run: Any, table: Mapping[str, Any], rows: List[Dict[str, Any]], word: str,
-              unit_reasons: List[str], signals: Any) -> None:
+              unit_reasons: List[str], unit_kinds: List[str], signals: Any, marked: Optional[str]) -> None:
         if unit.visible_only and "visible_only" not in self.read_without:
             self.read_without.append("visible_only")
         fields = [f for s in unit.sets for f in s.fields]
@@ -400,7 +459,7 @@ class _Units:
                                                   "href": box.meta.get(f"_list_href{sfx}")}
             boxes.append({"id": box.identity, "headers": head, "rows": box_rows})
         self.lists.append({"key": unit.key, "name": _unit_name(run, self.headers), "verdict": word,
-                           "reasons": unit_reasons,
+                           "reasons": unit_reasons, "reason_kinds": unit_kinds, "unrepaired_at": marked,
                            "boxes": boxes, "pagination": _pagination(unit, table, self.page.url),
                            "links_not_addresses": not_addresses, "signals": signals})
 

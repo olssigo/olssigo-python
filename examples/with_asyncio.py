@@ -21,7 +21,7 @@ import httpx
 from olssigo import FetchMode, Olssigo, RobotsState
 
 API_KEY = "olg_..."
-GROUP = None                             # a group id from the console — or None for every map
+GROUP = "grp_city"                       # a group id from the console, or "default" — maps() loads only that group
 AT_ONCE = 10                             # pages fetched at the same time
 
 
@@ -61,10 +61,10 @@ async def scrape(olssigo, group=GROUP):
         if page is None:
             disallowed = olssigo.fetch_plan(m).robots == RobotsState.DISALLOWED
             log(m.alias or m.page_id, "robots.txt disallows it — skipped" if disallowed else "needs a browser")
-        elif page.ok:
-            save(m, page.records())
         else:
-            log(m.alias or m.page_id, page.verdict, page.reasons)
+            save(m, page.records())                           # the units that read (ok · degraded)
+            if not page.ok:
+                log(m.alias or m.page_id, page.verdict, page.reasons)
     return pages
 
 

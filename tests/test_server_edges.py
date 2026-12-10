@@ -63,7 +63,7 @@ class Case(unittest.TestCase):
     def kit(self, *, loaded: bool = True, **kw: Any) -> Olssigo:
         kit = gathered(Olssigo(KEY, base_url=self.server.url, **kw), self.events)
         if loaded:
-            kit.maps()
+            kit.maps(group="default")
         return kit
 
     def of(self, kind: str) -> List[Any]:
@@ -80,30 +80,31 @@ class SD01ServerMismatch(Case):
             with self.subTest(code=code):
                 self.server.fail(404, path="/v1/sdk/sync", exact=True, code=code)
                 with self.assertRaises(errors.ServerMismatch) as raised:
-                    self.kit(loaded=False, cache=MemoryCache()).maps()
+                    self.kit(loaded=False, cache=MemoryCache()).maps(group="default")
                 self.assertEqual(raised.exception.path, "/v1/sdk/sync")
                 self.assertIn("older than this SDK", str(raised.exception))
 
     def test_SD01_the_first_list_refused(self) -> None:
         self.server.fail(400, path="/v1/sdk/sync", exact=True, code="bad_request")
         with self.assertRaises(errors.ServerMismatch):
-            self.kit(loaded=False, cache=MemoryCache()).maps()
+            self.kit(loaded=False, cache=MemoryCache()).maps(group="default")
 
     def test_SD01_a_kept_cursor_refused_starts_over(self) -> None:
         kit = self.kit(cache=MemoryCache())
         self.server.epoch += 1                                    # every cursor given so far is now refused (400)
         with mock.patch("olssigo.maps.time", lambda: 10 ** 10):   # past the interval: the list is asked again
-            self.assertEqual(len(kit.maps()), 1, "a 400 on a kept cursor is not a mismatch")
+            self.assertEqual(len(kit.maps(group="default")), 1, "a 400 on a kept cursor is not a mismatch")
 
     def test_SD01_the_download_on_a_server_without_it(self) -> None:
         self.server.fail(404, path="/v1/sdk/maps/batch", exact=True, code=None)
         with self.assertRaises(errors.ServerMismatch) as raised:
-            self.kit(loaded=False, cache=MemoryCache()).maps()
+            self.kit(loaded=False, cache=MemoryCache()).maps(group="default")
         self.assertEqual(raised.exception.path, "/v1/sdk/maps/batch")
 
     def test_SD01_a_404_with_a_code_is_that_thing_missing(self) -> None:
         kit = self.kit()
-        self.server.fail(404, path=f"/v1/sdk/maps/{kit.maps()[0].job_id}/revert", exact=True, code="not_found")
+        job = kit.maps(group="default")[0].job_id
+        self.server.fail(404, path=f"/v1/sdk/maps/{job}/revert", exact=True, code="not_found")
         with self.assertRaises(errors.RevertRefused) as raised:
             kit.revert(URL)
         self.assertEqual(raised.exception.reason, "not_found")
@@ -113,7 +114,8 @@ class SD01ServerMismatch(Case):
         SDK handles somewhere, and others): it returns, or raises an `olssigo.errors` error."""
         answers = [(400, "bad_request"), (403, "not_sdk_map"), (403, "rescans_off"), (404, None), (404, "not_found"),
                    (409, "candidate_changed"), (409, "conflict"), (422, "node_limit_exceeded"),
-                   (422, "validation_failed"), (426, "client_too_old"), (429, "rescan_limit"), (429, "same_page"),
+                   (422, "validation_failed"), (426, "client_too_old"), (426, "client_outdated"),
+                   (429, "same_page"),
                    (429, None)]
         for status, code in answers:
             for name, call in self.calls():
@@ -141,7 +143,7 @@ class SD01ServerMismatch(Case):
 
         def maps() -> Callable[[], Any]:
             kit = self.kit(loaded=False, cache=MemoryCache())
-            return kit.maps
+            return lambda: kit.maps(group="default")
 
         def read() -> Callable[[], Any]:
             kit = loaded()
@@ -190,7 +192,7 @@ class SD02BatchAgain(Case):
         (event,) = [e for e in page.events if e.kind == "map_not_loaded"]
         self.assertEqual(event.data["cause"], "download_failed")
         self.assertEqual(page.reasons, ["this page's map file could not be downloaded — call maps() again"])
-        kit.maps()                                                # within the interval: only the missing file
+        kit.maps(group="default")                                           # within the interval: only the missing file
         self.assertEqual(kit.read(html_v1(), URL).verdict, Verdict.OK)
 
     def test_SD02_a_page_outside_the_group(self) -> None:
@@ -201,10 +203,9 @@ class SD02BatchAgain(Case):
         kit = self.kit(loaded=False)
         kit.maps(group="grp_a")
         page = kit.read(html_v1(), OTHER)
-        self.assertEqual(page.verdict, Verdict.NO_MAP)
-        (event,) = [e for e in page.events if e.kind == "map_not_loaded"]
-        self.assertEqual(event.data["cause"], "not_in_group")
-        self.assertEqual(page.reasons, ["this page's map is not loaded — call maps() with this page's group"])
+        self.assertEqual(page.verdict, Verdict.NO_MAP, "a page of a group not loaded has no line")
+        self.assertEqual([e for e in page.events if e.kind == "map_not_loaded"], [])
+        self.assertNotIn(handle_of(OTHER), {ln.page_key for ln in kit.maps(group="grp_a")})
 
     def test_SD02_other_posts_are_sent_once(self) -> None:
         self.server.rescan_builder = lambda body, current: map_v2()
@@ -212,8 +213,7 @@ class SD02BatchAgain(Case):
         self.server.fail(503, path="/v1/sdk/rescans", exact=True)
         self.assertEqual((kit.rebuild(captured(html_v2())).reason), RebuildReason.SERVER)
         self.assertEqual(self.posts("/v1/sdk/rescans"), 1)
-        with mock.patch.object(settings, "RESCAN_MIN_SECONDS", 0):
-            ready = kit.rebuild(captured(html_v2()), wait=60)
+        ready = kit.rebuild(captured(html_v2()), wait=60)          # the failed submit wrote no last_rebuild
         self.assertEqual(ready.status, "ready")
         adopt = f"/v1/sdk/rescans/{ready.ticket['id']}/adopt"
         self.server.fail(503, path=adopt, exact=True)
@@ -221,7 +221,7 @@ class SD02BatchAgain(Case):
             kit.adopt(ready)
         self.assertEqual(self.posts(adopt), 1)
         self.assertEqual(kit.adopt(ready).status, "replaced")
-        revert = f"/v1/sdk/maps/{kit.maps()[0].job_id}/revert"
+        revert = f"/v1/sdk/maps/{kit.maps(group='default')[0].job_id}/revert"
         self.server.fail(503, path=revert, exact=True)
         with self.assertRaises(errors.ServerUnavailable):
             kit.revert(URL)
@@ -287,7 +287,7 @@ class SD04TooNew(Case):
         self.server.drop_file(self.human["meta"]["cause"]["job_id"])     # no spare to fall back on
         kit = self.kit(loaded=False)
         for _ in range(2):
-            lines = kit.maps()
+            lines = kit.maps(group="default")
             (event,) = [e for e in lines.events if e.kind == "map_too_new"]
             self.assertEqual(dict(event.data), {"version": settings.MAP_VERSION_MAX + 1,
                                                 "max": settings.MAP_VERSION_MAX})
@@ -322,9 +322,8 @@ class SD04TooNew(Case):
         rejected = [e for e in result.events if e.kind == "rescan_rejected"]
         self.assertEqual(rejected[0].data["reason"], "sdk_too_old")
         self.assertEqual(self.server.declined(), [], "left on the server for a newer SDK")
-        with mock.patch.object(settings, "RESCAN_MIN_SECONDS", 0):
-            self.server.fail(426, path="/v1/sdk/rescans", exact=True, code="client_too_old")
-            refused = kit.rebuild(captured(html_v2()))
+        self.server.fail(426, path="/v1/sdk/rescans", exact=True, code="client_too_old")
+        refused = kit.rebuild(captured(html_v2()), force=True)
         self.assertEqual((refused.status, refused.reason), ("skipped", RebuildReason.SDK_TOO_OLD))
 
     def test_SD04_a_rebuild_of_a_newer_map_is_not_sent(self) -> None:
@@ -345,7 +344,7 @@ class SD05Surface(Case):
 
     def test_SD05_the_result_types(self) -> None:
         kit = self.kit(loaded=False)
-        lines = kit.maps()
+        lines = kit.maps(group="default")
         self.assertIsInstance(lines, MapList)
         self.assertIsInstance(lines[0], MapLine)
         self.assertIsInstance(kit.read(html_v1(), URL), Page)
@@ -374,7 +373,7 @@ class SD05Surface(Case):
         self.assertIsInstance(back, MapLine)
         self.assertEqual((back.map_id, back.options.extra), (self.human["meta"]["id"], {"team": "news"}))
         self.assertEqual(back.to_dict()["events"][0]["kind"], "map_reverted")
-        (line,) = kit.maps()
+        (line,) = kit.maps(group="default")
         self.assertEqual({k: v for k, v in back.to_dict().items() if k != "events"}, line.to_dict())
 
 

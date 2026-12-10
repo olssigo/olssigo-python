@@ -35,7 +35,7 @@ class Case(unittest.TestCase):
     def kit(self, *, loaded: bool = True, **kw) -> Olssigo:
         kit = gathered(Olssigo(KEY, base_url=self.server.url, **kw), self.events)
         if loaded:
-            kit.maps()
+            kit.maps(group="default")
         return kit
 
     def kinds(self) -> list:
@@ -100,7 +100,8 @@ class K29TheMaterialLeaves(Case):
             cases.append(({"element_count": bad}, None))
         for given, want in cases:
             with self.subTest(given=given):
-                self.kit(auto_replace=True).rebuild(captured(html_v2(), raw=raw(), **given))
+                # not adopted: the page stays broken for the next round (an adopted map would read it — `not_broken`)
+                self.kit().rebuild(captured(html_v2(), raw=raw(), **given), force=True)
                 self.assertEqual(self.server.rescan_bodies[-1]["material"]["rendered_elements"], want)
 
     def test_K29_the_page_size_stays_in_the_material(self) -> None:
@@ -109,7 +110,7 @@ class K29TheMaterialLeaves(Case):
         self.kit(auto_replace=True).rebuild(captured(html_v2(), raw=raw(), element_count=3405))
         body = self.server.rescan_bodies[-1]
         self.assertEqual(set(body) - {"model"},
-                         {"map_id", "url", "nodes", "hidden_nodes", "viewport", "scroll", "material"})
+                         {"map_id", "url", "nodes", "hidden_nodes", "viewport", "scroll", "material", "units"})
         outside = json.dumps({k: v for k, v in body.items() if k != "material"})
         self.assertNotIn("rendered_elements", outside)
         self.assertNotIn("element_count", outside)

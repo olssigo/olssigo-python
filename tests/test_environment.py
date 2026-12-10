@@ -58,7 +58,7 @@ class K21Cache(Case):
     def test_K21_the_folder_in_the_settings_is_the_default(self) -> None:
         self.server.put(URL, body=map_v1())
         kit = Olssigo(KEY, base_url=self.server.url)
-        kit.maps()
+        kit.maps(group="default")
         self.assertIsInstance(kit.cache, olssigo.DiskCache)
         self.assertEqual(kit.cache.root, os.path.abspath(os.path.expanduser(settings.CACHE_DIR)))
         self.assertTrue(os.path.isdir(os.path.join(kit.cache.root, "maps")))
@@ -67,7 +67,7 @@ class K21Cache(Case):
     def test_K21_memory_cache_writes_nothing(self) -> None:
         self.server.put(URL, body=map_v1())
         kit = Olssigo(KEY, base_url=self.server.url, cache=olssigo.MemoryCache())
-        kit.maps()
+        kit.maps(group="default")
         self.assertEqual(kit.read(html_v1(), URL).verdict, "ok")
         self.assertEqual(os.listdir(self.tmp.name), [])
         self.assertFalse(os.path.exists(os.path.expanduser(settings.CACHE_DIR)) and
@@ -77,7 +77,7 @@ class K21Cache(Case):
         self.server.put(URL, body=map_v2(), extracted_at="2026-11-01T00:00:00Z")
         current = self.server.put(URL, body=map_v1(), extracted_at="2026-11-02T00:00:00Z")
         mine = RecordingCache()
-        Olssigo(KEY, base_url=self.server.url, cache=mine).maps()
+        Olssigo(KEY, base_url=self.server.url, cache=mine).maps(group="default")
         self.assertEqual(os.listdir(self.tmp.name), [])
         puts = [n for op, n in mine.calls if op == "put"]
         self.assertTrue(any(current["meta"]["id"] in n for n in puts), "the map file went to the user's cache")
@@ -92,7 +92,7 @@ class K21Cache(Case):
         other = os.path.join(self.tmp.name, "elsewhere")
         kit = Olssigo(KEY, base_url=self.server.url, cache=other)
         self.assertIsInstance(kit.cache, olssigo.DiskCache)
-        kit.maps()
+        kit.maps(group="default")
         self.assertTrue(os.path.isdir(os.path.join(other, "maps")))
         self.assertEqual(os.listdir(self.tmp.name), ["elsewhere"])
         with self.assertRaises(TypeError):
@@ -115,7 +115,7 @@ class K22Transport(Case):
                 return err.code, dict(err.headers), err.read()
         self.server.rescan_builder = lambda body, current: map_v2()
         kit = Olssigo(KEY, base_url=self.server.url, transport=transport, auto_replace=True, timeout=7)
-        kit.maps()
+        kit.maps(group="default")
         self.assertEqual(kit.rebuild(captured(html_v2())).status, "replaced")
         self.assertEqual(len(calls), len(self.server.seen()), "nothing went around the transport")
         self.assertIn("POST", {m for m, _, _ in calls})
@@ -141,7 +141,7 @@ class K23Settings(Case):
         params = set(inspect.signature(Olssigo).parameters)
         self.assertEqual(params, {"api_key", "base_url", "cache", "transport", "timeout", "log_level",
                                   "raise_on", "spares", "pagination", "list_headers", "thresholds", "auto_replace",
-                                  "wait", "pages"})
+                                  "wait", "rebuild_every", "retry_unrepaired_every", "pages"})
 
     def test_K23_wrong_values_are_refused(self) -> None:
         for kw in ({"auto_replace": "sometimes"}, {"auto_replace": 1}, {"wait": -1}, {"raise_on": ("ok",)},
@@ -162,7 +162,7 @@ class K24Threads(Case):
             self.server.put(url, body=map_v1(), extracted_at="2026-11-02T00:00:00Z")
         self.server.rescan_dedupe = False                     # the SDK's interval alone keeps it to one per page
         kit = Olssigo(KEY, base_url=self.server.url, cache=os.path.join(self.tmp.name, "c"))
-        kit.maps()
+        kit.maps(group="default")
         errors_seen: list = []
         verdicts: list = []
         skipped: list = []
@@ -206,7 +206,7 @@ class K25Processes(Case):
                   "settings.SYNC_INTERVAL_SECONDS = 0\n"
                   "for _ in range(5):\n"
                   "    kit = Olssigo(%r, base_url=%r, cache=%r)\n"
-                  "    for line in kit.maps():\n"
+                  "    for line in kit.maps(group='default'):\n"
                   "        kit.read('<html></html>', line.url)\n") % (PROJECT, KEY, self.server.url, folder)
         procs = [subprocess.Popen([sys.executable, "-c", script], stderr=subprocess.PIPE) for _ in range(2)]
         for n in range(30, 40):
@@ -220,7 +220,7 @@ class K25Processes(Case):
                 with open(os.path.join(root, name), encoding="utf-8") as handle:
                     json.load(handle)                          # no half-written file
         self.server.clear()
-        self.assertEqual(len(Olssigo(KEY, base_url=self.server.url, cache=folder).maps()), 40)
+        self.assertEqual(len(Olssigo(KEY, base_url=self.server.url, cache=folder).maps(group="default")), 40)
 
 
 def toml_keys(path: str) -> dict:

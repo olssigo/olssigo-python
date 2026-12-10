@@ -68,7 +68,8 @@ class _Throttled(_Answer):
 
 class _Coded(_Answer):
     """A refusal the caller turns into its own error — 403 `not_sdk_map` · `rescans_off`, 409 `candidate_changed`,
-    422 `node_limit_exceeded`, 426 `client_too_old`, 429 `rescan_limit` · `same_page`."""
+    422 `node_limit_exceeded` · `unknown_units` (a rebuild's unit keys the server's map does not read), 426
+    `client_too_old` · `client_outdated` (said as "upgrade"), 429 `same_page`."""
 
     def __init__(self, status: int, code: Optional[str], path: str = "") -> None:
         super().__init__(f"{status} {code}")
@@ -77,6 +78,9 @@ class _Coded(_Answer):
         self.path = path
 
     def public(self) -> OlssigoError:
+        if self.status == 426:
+            return OlssigoError(f"The map server takes this request only from a newer olssigo ({self.status} "
+                                f"{self.code}) — run pip install -U olssigo.")
         return OlssigoError(f"The map server refused the request ({self.status} {self.code}) for {self.path}.")
 
 
@@ -144,9 +148,10 @@ class _Wire:
                 tried = self._again(tried)
                 continue
             code = _code(raw)
-            if (status == 429 and code in ("rescan_limit", "same_page")) or (status == 409
-                                                                             and code == "candidate_changed"):
+            if (status == 429 and code == "same_page") or (status == 409 and code == "candidate_changed"):
                 raise _Coded(status, code, path)
+            if status == 422 and code == "validation_failed" and _detail_field(raw) == "units":
+                raise _Coded(status, "unknown_units", path)      # a unit key the server's map no longer reads
             if status == 429:
                 wait = _retry_after(answer_headers)
                 if wait is None:
@@ -199,7 +204,7 @@ def _refused(status: int, code: Optional[str], path: str) -> None:
         raise _Coded(status, code, path)
     if status == 422 and code == "node_limit_exceeded":
         raise _Coded(status, code, path)
-    if status == 426:                                 # a write this SDK is too old for (its map version)
+    if status == 426:                                 # this SDK is too old: for a write (its map version), or at all
         raise _Coded(status, code or "client_too_old", path)
     if status in (401, 403):
         if code == "account_deleting":
@@ -272,6 +277,17 @@ def _code(body: bytes) -> Optional[str]:
         return None
     code = answer.get("code") if isinstance(answer, dict) else None
     return code if isinstance(code, str) else None
+
+
+def _detail_field(body: bytes) -> Optional[str]:
+    """The field a 422 names (`detail.field`), or None."""
+    try:
+        answer = json.loads(body.decode("utf-8")) if body else None
+    except ValueError:
+        return None
+    detail = answer.get("detail") if isinstance(answer, dict) else None
+    named = detail.get("field") if isinstance(detail, dict) else None
+    return named if isinstance(named, str) else None
 
 
 def _retry_after(headers: Mapping[str, str]) -> Optional[float]:

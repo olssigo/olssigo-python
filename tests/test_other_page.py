@@ -196,7 +196,7 @@ class ThroughTheKit(unittest.TestCase):
         self.server.put(URL, body=current, extracted_at="2026-11-02T00:00:00Z")
         self.kit = gathered(Olssigo(KEY, base_url=self.server.url, cache=__import__("olssigo").MemoryCache()),
                             self.events)
-        self.kit.maps()
+        self.kit.maps(group="default")
         self.server.clear()
 
     def kinds(self) -> list:

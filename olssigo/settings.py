@@ -46,6 +46,9 @@ HTTP_TIMEOUT_SECONDS = 30.0
 BODY_FETCH_INTERVAL_SECONDS = 0.5
 #: Map files asked for in one download request (the server's limit).
 BATCH_MAPS_MAX = 100
+#: Page IDs asked for in one `maps(page_ids=...)` request (the server's limit, set by the length of an address a
+#: gateway takes); a longer list goes in several requests.
+PAGE_IDS_MAX = 100
 #: Retries of one request after a 429 before raising `ServerUnavailable`.
 RATE_LIMIT_RETRIES = 4
 #: Seconds of the first wait after a 429 without `Retry-After`; doubles on each further 429.
@@ -74,14 +77,19 @@ EVENT_LEVELS = {
     **{kind: "warning" for kind in ("stale", "blocked", "gone", "unavailable", "moved", "needs_browser", "degraded",
                                      "cached_maps", "rescan_rejected", "rescan_skipped", "rescan_unchecked",
                                      "viewport_mismatch", "link_not_address", "other_page", "map_replaced",
-                                     "map_not_loaded", "throttled", "map_too_new")},
-    **{kind: "info" for kind in ("spare_used", "map_refreshed", "rescan_submitted", "rescan_ready", "map_reverted",
-                                  "read_without", "vendor_seen")},
+                                     "map_not_loaded", "throttled", "map_too_new", "rescan_left_out")},
+    **{kind: "info" for kind in ("spare_used", "map_refreshed", "rescan_submitted", "rescan_resumed", "rescan_ready",
+                                  "map_reverted", "read_without", "vendor_seen")},
 }
 
 # ── Rebuilding a map ──────────────────────────────────────────────────────────────────────────────────────────
-#: Seconds before `rebuild` submits the same map again in one client (a guard against runaway loops).
-RESCAN_MIN_SECONDS = 600.0
+#: Seconds `rebuild` leaves between two rebuilds of one page by default (`Olssigo(rebuild_every=…)`): a day. Counted
+#: from the page's `last_rebuild`, which the server gives every machine, so it holds across machines and processes.
+REBUILD_EVERY_SECONDS = 24 * 60 * 60
+#: Seconds before `rebuild` tries again units a rebuild could not fix (`unrepaired_at` —
+#: `Olssigo(retry_unrepaired_every=…)`): thirty days. Within it a page whose only units that do not read are such units
+#: is `skipped` (`already_tried`).
+RETRY_UNREPAIRED_EVERY_SECONDS = 30 * 24 * 60 * 60
 #: Seconds `rebuild` waits for the server by default; 0 asks once and may return `pending`.
 RESCAN_WAIT_SECONDS = 0.0
 #: Seconds between two polls while `rebuild` waits.

@@ -41,7 +41,7 @@ class Case(unittest.TestCase):
         """One Olssigo with the maps loaded (`maps()` — what a script does first); `loaded=False` leaves it empty."""
         kit = gathered(Olssigo(kw.pop("api_key", KEY), base_url=self.server.url, **kw), self.events)
         if loaded:
-            kit.maps()
+            kit.maps(group="default")
         return kit
 
     def kinds(self) -> List[str]:
@@ -223,7 +223,7 @@ class T06Key(Case):
         self.assertEqual(kit.read(html_v1(), URL).verdict, "no_map")
         self.assertEqual(self.server.seen(""), [])
         with self.assertRaises(errors.KeyRejected):
-            kit.maps()
+            kit.maps(group="default")
 
 
 class T07NoEnvironment(unittest.TestCase):
@@ -258,7 +258,7 @@ class T09Defaults(Case):
         kit = gathered(Olssigo(KEY, base_url=self.server.url, raise_on=("stale",), spares=False,
                                thresholds=Thresholds(record_ratio_low=0.9)), mine)
         self.server.put(URL, body=map_v2(), extracted_at="2026-10-01T00:00:00Z")     # an older spare that fits v2
-        kit.maps()
+        kit.maps(group="default")
         # thresholds — 2 of 3 rows is below 0.9
         self.assertEqual(kit.read(html_v1(rows=2), URL).verdict, "degraded")
         self.assertEqual(kit.read(html_v1(rows=2), URL, thresholds=None).verdict, "degraded")
@@ -495,7 +495,7 @@ class MapsAndGroups(Case):
 
     def test_my_maps(self) -> None:
         self.server.put(URL2, body=map_v1(), extracted_at="2026-11-02T00:00:00Z", alias="Notices")
-        lines = self.kit().maps()
+        lines = self.kit().maps(group="default")
         self.assertEqual({ln.url for ln in lines}, {URL, URL2})
         notice = next(ln for ln in lines if ln.url == URL2)
         self.assertEqual(notice.alias, "Notices")
@@ -563,7 +563,7 @@ class T17ConstantsAreText(unittest.TestCase):
         server.put(URL, body=map_v1())
         from olssigo import MapRole, Verdict
         kit = Olssigo(KEY, base_url=server.url)
-        kit.maps()
+        kit.maps(group="default")
         page = kit.read(html_v2(), url=URL)
         self.assertEqual(page.verdict, Verdict.STALE)
         self.assertEqual(page.map_role, MapRole.CURRENT)
@@ -629,7 +629,7 @@ class T19BothForms(Case):
                 server.put(URL, body=map_v1())
                 server.rescan_builder = lambda body, current: map_v2()
                 kit = Olssigo(KEY, base_url=server.url, auto_replace=value)
-                kit.maps()
+                kit.maps(group="default")
                 self.assertEqual(kit.rebuild(captured(html_v2())).status, RebuildStatus.REPLACED)
         for value in (AutoReplace.NEVER, False, "never"):
             self.assertEqual(self.kit(auto_replace=value).auto_replace, AutoReplace.NEVER)
@@ -823,15 +823,16 @@ class T23PageKey(Case):
 
     def test_T23_the_page_key(self) -> None:
         kit = self.kit()
-        (line,) = kit.maps()
+        (line,) = kit.maps(group="default")
         self.assertEqual(kit.read(html_v1(), URL + "?p=2").page_key, line.page_key)
         self.assertEqual(line.page_key, handle_of(URL))
         self.assertIsNone(kit.read("<html></html>", NO_MAP).page_key)
 
 
 class T24PublicNames(unittest.TestCase):
-    CONSTANTS = ["Verdict", "EventKind", "RebuildStatus", "RebuildReason", "AutoReplace", "MapRole", "RobotsState",
-                 "PagerKind", "LogLevel", "FetchMode", "UnitKind", "AdviceKind"]
+    CONSTANTS = ["Verdict", "EventKind", "RebuildStatus", "RebuildReason", "RebuildUnit", "LeftOutReason",
+                 "AutoReplace", "MapRole", "RobotsState", "PagerKind", "LogLevel", "FetchMode", "UnitKind",
+                 "AdviceKind", "ReasonKind"]
 
     def test_T24_the_public_names(self) -> None:
         self.assertEqual(sorted(olssigo.__all__),
@@ -957,7 +958,7 @@ class T27TheMapsPage(PagesCase):
     def test_T27_rebuild_waits_as_the_page_says(self) -> None:
         from olssigo import PageOptions, RebuildStatus
         kit = self.kit(wait=30, pages=[PageOptions("Notices", wait=0)])            # the server has not built it yet
-        kit.maps()                                                                  # loading paces its downloads
+        kit.maps(group="default")                                                          # loading paces its downloads
         self.sleep.reset_mock()
         self.assertEqual(kit.rebuild(captured(html_v2(), url=URL)).status, RebuildStatus.PENDING,
                          "wait=0 — submit only")
@@ -988,7 +989,7 @@ class T28ByIdOrAlias(PagesCase):
         self.server.pages[handle_of(URL2)]["alias"] = "Notices"
         kit = self.kit(pages=[PageOptions("Notices", spares=False)], loaded=False)
         with self.assertRaises(ValueError) as caught:
-            kit.maps()
+            kit.maps(group="default")
         for url in (URL, URL2):
             self.assertIn(self.page_id(url), str(caught.exception))
         with self.assertRaises(ValueError):
@@ -998,7 +999,7 @@ class T28ByIdOrAlias(PagesCase):
         from olssigo import PageOptions
         kit = self.kit(pages=[PageOptions(self.page_id(URL)), PageOptions("Notices")], loaded=False)
         with self.assertRaises(ValueError):
-            kit.maps()
+            kit.maps(group="default")
         with self.assertRaises(ValueError):
             kit.read(html_v1(), URL)
 
@@ -1010,7 +1011,7 @@ class T29TheLines(PagesCase):
         secret = URL2 + "?token=abc"
         mine = PageOptions("Events", url=secret, extra={"pages": 3})
         kit = self.kit(pages=[mine])
-        lines = {m.page_id: m for m in kit.maps()}
+        lines = {m.page_id: m for m in kit.maps(group="default")}
         self.assertEqual(set(lines), {self.page_id(URL), self.page_id(URL2)})
         events, notices = lines[self.page_id(URL2)], lines[self.page_id(URL)]
         self.assertEqual((events.url, events.options.extra["pages"]), (secret, 3), "PageOptions.url is the address")
@@ -1044,7 +1045,7 @@ class T30MapByPage(PagesCase):
                 self.assertEqual(kit.map(given)["meta"]["id"], self.other["meta"]["id"])
                 self.assertEqual(kit.fetch_plan(given).url, URL2)
         self.assertEqual(kit.read(html_v1(), URL, map="No such alias").verdict, "no_map")
-        (line,) = [m for m in kit.maps() if m.alias == "Notices"]
+        (line,) = [m for m in kit.maps(group="default") if m.alias == "Notices"]
         self.assertEqual(kit.map(line)["meta"]["id"], self.human["meta"]["id"])
 
 
@@ -1103,12 +1104,16 @@ class T34UnmatchedPageOptions(PagesCase):
 
     def test_T34_one_line_for_each_that_matches_no_page(self) -> None:
         from olssigo import PageOptions
-        kit = self.kit(pages=[PageOptions("Notcies", spares=False), PageOptions("pg_" + "0" * 32, wait=0),
-                              PageOptions("Notices", spares=False)], loaded=False)
-        lines = self.warnings(lambda: (kit.maps(), kit.read(html_v1(), URL), kit.maps(), kit.read(html_v1(), URL2)))
-        self.assertEqual(lines, ["olssigo: PageOptions('Notcies') matches no page — check the alias or Page ID",
-                                 f"olssigo: PageOptions('pg_{'0' * 32}') matches no page — check the alias or Page ID"],
-                         "one line each, once — none for the one that matches")
+        """Only a Page ID loaded with `maps(page_ids=...)` can be known to match no page — an alias may sit in a group
+        not loaded."""
+        absent = "pg_" + "0" * 32
+        kit = self.kit(pages=[PageOptions("Notcies", spares=False), PageOptions(absent, wait=0),
+                              PageOptions(self.page_id(URL), spares=False)], loaded=False)
+        ids = [self.page_id(URL), self.page_id(URL2), absent]
+        lines = self.warnings(lambda: (kit.maps(page_ids=ids), kit.read(html_v1(), URL), kit.maps(page_ids=ids),
+                                       kit.read(html_v1(), URL2)))
+        self.assertEqual(lines, [f"olssigo: PageOptions('{absent}') matches no page — check the alias or Page ID"],
+                         "one line, once — none for the one that matches, none for an alias")
         self.assertEqual(kit.read(html_v1(), URL).verdict, "ok", "reading goes on")
         self.assertNotIn("page_options", " ".join(self.kinds()), "no event")
         self.assertEqual({e.kind for e in self.events} - {k.value for k in __import__("olssigo").EventKind}, set())
@@ -1119,12 +1124,12 @@ class T34UnmatchedPageOptions(PagesCase):
         self.server.move(handle_of(URL), "grp_city")
         kit = self.kit(pages=[PageOptions("Events", spares=False)])
         self.assertEqual(self.warnings(lambda: kit.maps(group="grp_city")), [], "a group may not hold every page")
-        self.assertEqual(self.warnings(lambda: kit.maps()), [], "every page — Events is one")
+        self.assertEqual(self.warnings(lambda: kit.maps(group="default")), [], "every page — Events is one")
 
     def test_T34_no_line_when_all_match(self) -> None:
         from olssigo import PageOptions
         kit = self.kit(pages=[PageOptions("Notices"), PageOptions(self.page_id(URL2))])
-        self.assertEqual(self.warnings(lambda: kit.maps()), [])
+        self.assertEqual(self.warnings(lambda: kit.maps(group="default")), [])
 
 
 class T35PageIdShape(PagesCase):
