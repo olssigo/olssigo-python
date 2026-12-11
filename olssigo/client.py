@@ -583,9 +583,11 @@ class Olssigo:
     def maps(self, *, group: Optional[str] = None, page_ids: Optional[Sequence[str]] = None) -> "MapList":
         """Load the maps of one group or of some pages from the server and return them as a `MapList` of `MapLine`.
 
-        Give one of the two: `group` — a group id from the console, or `"default"` — loads that group and its
-        subgroups; `page_ids` — a list of Page IDs — loads those pages. Nothing else is loaded: reads find a map only
-        among what was loaded, and a process may load several targets.
+        Give one of the two: `group` — a group id from the console (the extension's group menu · Copy group ID), a
+        group name, or `"default"` — loads that group and its subgroups; `page_ids` — a list of Page IDs — loads those
+        pages. Nothing else is loaded: reads find a map only among what was loaded, and a process may load several
+        targets. A name works when one group alone has it (case is not told apart); names can repeat under different
+        groups and can be renamed, so code that keeps running is better off with the id, which never changes.
 
         Each line has `page_id` · `url` · `alias` · `page_key` · `map_id` · `job_id` · `extracted_at` · `group` ·
         `options`. `url` is the page's `PageOptions.url` when given, else its saved address.
@@ -593,9 +595,9 @@ class Olssigo:
         Map files (current and spare) are downloaded only when not cached yet. Calling `maps()` again asks the server
         what changed, once the interval it gives has passed (kept in the cache folder, so other processes sharing it
         wait too) — one request for every target loaded; within it, nothing is sent but the missing map files. A page
-        whose current map changed gets a `map_refreshed` event in `.events`. An unknown group is a `ValueError`. With
-        no answer from the server, or when it asks to wait, the maps already loaded are used (`cached_maps` ·
-        `throttled`).
+        whose current map changed gets a `map_refreshed` event in `.events`. An unknown group, or a name more than one
+        group has, is a `ValueError`. With no answer from the server, or when it asks to wait, the maps already loaded
+        are used (`cached_maps` · `throttled`).
         """
         target = _target(group, page_ids)
         with self._call() as events:
@@ -1142,15 +1144,15 @@ def _pick(given: Any, mine: Optional[PageOptions], name: str, default: Any) -> A
 
 
 def _target(group: Any, page_ids: Any) -> Tuple[str, Any]:
-    """What `maps()` loads — ("group", id) or ("pages", Page IDs); a `ValueError` before anything is sent."""
+    """What `maps()` loads — ("group", id or name) or ("pages", Page IDs); a `ValueError` before anything is sent."""
     if group is None and page_ids is None:
-        raise ValueError("maps() needs group= or page_ids= — a group id from the console (or \"default\"), or a list "
-                         "of Page IDs")
+        raise ValueError("maps() needs group= or page_ids= — a group id or name from the console (or \"default\"), "
+                         "or a list of Page IDs")
     if group is not None and page_ids is not None:
         raise ValueError("maps() takes group= or page_ids=, not both")
     if group is not None:
         if not isinstance(group, str) or not group:
-            raise ValueError(f"group is a group id from the console or \"default\", not {group!r}")
+            raise ValueError(f"group is a group id or name from the console or \"default\", not {group!r}")
         return ("group", group)
     if isinstance(page_ids, (str, bytes, Mapping)) or not isinstance(page_ids, Iterable):
         raise ValueError(f"page_ids is a list of Page IDs (pg_…), not {page_ids!r}")

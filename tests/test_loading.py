@@ -116,6 +116,25 @@ class L03Groups(Case):
         self.assertEqual(kit.read(html_v1(), B).verdict, "ok")
 
 
+    def test_L03_a_group_by_its_name(self) -> None:
+        """A name one group alone has loads that group (case aside), as its id does; a name more than one group has, or
+        no group has, is a `ValueError` that says to pass the id."""
+        kit = self.kit()
+        self.assertEqual([(m.url, m.group) for m in kit.maps(group="a")], [(A, "grp_a")], "by the name")
+        self.assertEqual([m.url for m in kit.maps(group="grp_a")], [A], "the name and the id are one group")
+        self.assertEqual(self.server.first_lists()[0], {"group": "a"}, "the name goes to the server as given")
+        self.server.add_group("grp_sub", "News", "grp_a")
+        self.server.add_group("grp_top", "news")
+        with self.assertRaises(ValueError) as twice:
+            kit.maps(group="NEWS")
+        self.assertIn("more than one group is named 'NEWS'", str(twice.exception))
+        self.assertIn("pass the group id", str(twice.exception))
+        with self.assertRaises(ValueError) as none:
+            kit.maps(group="no such group")
+        self.assertIn("no group 'no such group'", str(none.exception))
+        self.assertEqual([m.url for m in kit.maps(group="grp_a")], [A], "a refused name left the loaded group alone")
+
+
 class L04MapsAgain(Case):
 
     def test_L04_what_changed_only(self) -> None:

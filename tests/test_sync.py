@@ -304,8 +304,8 @@ class Y13Targets(Case):
     def test_Y13_a_target_is_needed(self) -> None:
         kit = self.kit()
         for kwargs, said in (
-                ({}, 'maps() needs group= or page_ids= — a group id from the console (or "default"), or a list of '
-                     'Page IDs'),
+                ({}, 'maps() needs group= or page_ids= — a group id or name from the console (or "default"), or a '
+                     'list of Page IDs'),
                 ({"group": "default", "page_ids": [self.page_id(url_of(1))]},
                  "maps() takes group= or page_ids=, not both"),
                 ({"page_ids": []}, "page_ids is a list of Page IDs (pg_…), not []"),

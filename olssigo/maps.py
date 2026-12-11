@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import json
 import threading
 from time import time
+import unicodedata
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 import urllib.parse
 
@@ -214,12 +215,42 @@ def _home(tree: List[Mapping[str, Any]], group_id: Optional[str]) -> Optional[st
     return next((g.get("id") for g in tree if g.get("is_default")), group_id)
 
 
+def _no_group(group: str) -> str:
+    return f"no group {group!r} in your drawer — a group id or name from the console, or \"default\""
+
+
+def _many_groups(group: str, ids: List[str]) -> str:
+    named = f" ({', '.join(ids)})" if ids else ""
+    return (f"more than one group is named {group!r}{named} — names repeat under different groups; pass the group id "
+            "from the console")
+
+
+def _fold(name: str) -> str:
+    """A group name as the server compares it — NFKC, case-folded."""
+    return unicodedata.normalize("NFKC", name).casefold()
+
+
+def _named(tree: List[Mapping[str, Any]], name: str) -> List[str]:
+    """The ids of the groups with this name."""
+    return sorted(str(g.get("id")) for g in tree if isinstance(g.get("name"), str) and _fold(g["name"]) == _fold(name))
+
+
+def _group_id(tree: List[Mapping[str, Any]], group: str) -> Optional[str]:
+    """The group `group=` names: `"default"`, a group id, or a group name that one group alone has (as the server
+    reads it); `ValueError` when no group or more than one has that name."""
+    for g in tree:
+        if (group == "default" and g.get("is_default")) or g.get("id") == group:
+            return g.get("id")
+    named = _named(tree, group)
+    if len(named) == 1:
+        return named[0]
+    raise ValueError(_many_groups(group, named) if named else _no_group(group))
+
+
 def _scope(tree: List[Mapping[str, Any]], group: str) -> Set[Optional[str]]:
-    """The group (`"default"` for the default group) and its subgroups; `ValueError` when there is no such group."""
-    wanted = next((g.get("id") for g in tree if (group == "default" and g.get("is_default")) or g.get("id") == group),
-                  None)
-    if wanted is None:
-        raise ValueError(f"no group {group!r} in your drawer — a group id from the console, or \"default\"")
+    """The group (`_group_id` — a name works too) and its subgroups; `ValueError` when there is no such group or the
+    name is not one group's."""
+    wanted = _group_id(tree, group)
     found: Set[Optional[str]] = {wanted}
     todo = [wanted]
     while todo:
@@ -493,8 +524,9 @@ class _Maps:
                 state["targets"].pop(key, None)
                 if group == "default":                 # it always has one: the server does not take the request
                     raise ServerMismatch(err.path, f"it answered 400 {err.code}") from None
-                raise ValueError(f"no group {group!r} in your drawer — a group id from the console, or "
-                                 "\"default\"") from None
+                if err.code == "group_ambiguous":      # a name more than one group has — the ids, if the tree is known
+                    raise ValueError(_many_groups(group, _named(_tree_of(state), group))) from None
+                raise ValueError(_no_group(group)) from None
             scope = sorted(g for g in _scope(_tree_of(state), group) if isinstance(g, str))
             if entry.get("scope") in (None, scope):
                 entry.update(scope=scope, done=True, next=None)

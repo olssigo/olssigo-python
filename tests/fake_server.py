@@ -2,7 +2,8 @@
 
 It keeps pages, their maps, groups and page → group relations in memory and answers:
 - `GET /v1/sdk/sync` — the first list of one target (`group=` — that group and its subgroups — or `pages=` — Page IDs,
-  `page_ids_max` at most; neither, both or an unknown group is 400, more Page IDs 422) with each page's `group_id` and
+  `page_ids_max` at most; `group=` takes `default`, an id or a name one group alone has — neither, both or an unknown
+  group is 400, a name more than one group has 400 `group_ambiguous`, more Page IDs 422) with each page's `group_id` and
   current map head (no file), and the group tree on the first answer and when it changed; then what changed in the
   whole drawer since the cursor (a new current map, a group or alias change, `map: null` for a page whose maps were
   deleted); every answer says `sync_after_seconds`; past `sync_per_minute` syncs in a minute, 429 with a `Retry-After`
@@ -30,6 +31,7 @@ import hashlib
 import logging
 import shutil
 import tempfile
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -696,12 +698,21 @@ class FakeServer:
         self._sync_minute = (int(now // 60), count)
         return math.ceil(60 - now % 60) if count > self.sync_per_minute else None
 
+    def _named(self, name: str) -> List[str]:
+        """The ids of the groups with this name — compared as the server does (NFKC, case-folded)."""
+        fold = lambda text: unicodedata.normalize("NFKC", text).casefold()   # noqa: E731
+        return sorted(g["id"] for g in self.groups if fold(g["name"]) == fold(name))
+
     def _scope(self, group: str) -> Optional[set]:
-        """The group (`default` too) and its subgroups; None when there is no such group."""
+        """The group (`default`, an id, or a name one group alone has) and its subgroups; None when there is no such
+        group (a name more than one group has is answered before — `_sync`)."""
         ids = {g["id"] for g in self.groups}
         wanted = DEFAULT_GROUP if group in ("default", DEFAULT_GROUP) else group
         if wanted not in ids:
-            return None
+            named = self._named(group)
+            if len(named) != 1:
+                return None
+            wanted = named[0]
         found, todo = {wanted}, [wanted]
         while todo:
             parent = todo.pop()
@@ -740,6 +751,9 @@ class FakeServer:
                 return 400, {}, {"code": "bad_request"}
             if len(set(ids)) > self.page_ids_max:
                 return 422, {}, {"code": "validation_failed"}
+            if group is not None and group not in ("default", DEFAULT_GROUP) \
+                    and group not in {g["id"] for g in self.groups} and len(self._named(group)) > 1:
+                return 400, {}, {"code": "group_ambiguous", "detail": {"groups": self._named(group)}}
             scope = self._scope(group) if group is not None else None
             if group is not None and scope is None:
                 return 400, {}, {"code": "bad_request"}

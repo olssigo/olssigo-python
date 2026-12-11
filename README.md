@@ -18,8 +18,8 @@ Python 3.10+. One dependency: an HTML5 parser (selectolax).
 
 1. Install the Olssigo browser extension and sign in ([getting started](https://olssigo.com/docs/getting-started.html)).
 2. Open a page you want to read and scan it. Its map is saved to your account. Give the page a name (**Name this page**
-   in the extension's dashboard), or put it in a group (in the extension, or on your account page, which also copies
-   the group's ID) — your script can then name it.
+   in the extension's dashboard), or put it in a group (in the extension or on your account page — both copy the
+   group's ID) — your script can then name it.
 3. Make an API key in the web console ([API key](https://olssigo.com/account/api-key.html)).
 
 Without any map, `maps(group="default")` is empty and every read is `no_map`. Where to find the IDs, what uses credits and which
@@ -41,7 +41,7 @@ for m in olssigo.maps(group="grp_city"):         # a group's pages, with their m
         print(m.alias or m.page_id, page.verdict, page.reasons)
 ```
 
-- `maps(group=…)` downloads the maps of one group (a group ID from the console, or `"default"`) and keeps them in
+- `maps(group=…)` downloads the maps of one group (a group ID or name from the console, or `"default"`) and keeps them in
   `~/.olssigo`. Called again, it asks the server only every few minutes (the server says how long), and then only for
   what changed.
 - `read()` never calls the server and never fetches the page. It reads with what `maps()` loaded.
@@ -51,7 +51,9 @@ for m in olssigo.maps(group="grp_city"):         # a group's pages, with their m
 
 `maps()` loads only what you name — there is no "load everything":
 
-- `maps(group="grp_city")` — a group and its subgroups. `"default"` is the group a page is in until you move it.
+- `maps(group="grp_city")` — a group and its subgroups. `"default"` is the group a page is in until you move it. A
+  group name works too (`maps(group="ko-gov")`) when one group alone has it, case aside; names can repeat under
+  different groups and can be renamed, so a script that keeps running is better off with the ID.
 - `maps(page_ids=["pg_…", "pg_…"])` — some pages, by Page ID. For picking a few maps; for many, put them in a group
   and load the group.
 
@@ -132,7 +134,7 @@ Errors are few. `maps()` raises `olssigo.errors.KeyRejected` for a wrong or rota
 and a `cached_maps` event), and `olssigo.errors.ServerMismatch` when the server does not take the SDK's requests (one
 older than this SDK). `read()` raises only for wrong arguments, and for the verdicts you list in `raise_on`. Every
 error is an `olssigo.errors.OlssigoError`, except a wrong argument: `ValueError` or `TypeError` — `maps()` without
-`group=` or `page_ids=`, or with a group that does not exist, is a `ValueError`.
+`group=` or `page_ids=`, with a group that does not exist, or with a name more than one group has, is a `ValueError`.
 
 `page.advice` gives the same in code, cheapest first, with the evidence.
 

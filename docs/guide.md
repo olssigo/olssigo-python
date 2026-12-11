@@ -171,7 +171,9 @@ picklable too — otherwise a `TypeError` names it).
 `maps()` loads only what you name, and there is no "load everything". Give one of:
 
 - `group=` — a group ID from the console, or `"default"` (where a page is until you move it). The group comes with its
-  subgroups.
+  subgroups. A group name works too when one group alone has it (case aside); a name more than one group has is a
+  `ValueError` that names their IDs. Names repeat and change, IDs do not — a script that keeps running is better off
+  with the ID (the extension's group menu · **Copy group ID**, or the account page).
 - `page_ids=` — a list of Page IDs (`pg_…`). For picking a few maps; for many, put them in a group and load the
   group. A long list goes in requests of 100 (`PAGE_IDS_MAX`), each counted by the server's limit.
 
