@@ -14,7 +14,7 @@ from typing import Any, List
 from unittest import mock
 
 import olssigo
-from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, no_sleep
+from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, past, no_sleep
 from support import PROJECT
 from gathered import gathered
 from olssigo import LogLevel, MemoryCache, Olssigo, PageOptions, settings
@@ -145,7 +145,7 @@ class L04MapsAgain(Case):
         self.assertEqual(self.calls(), [], "asked again within the interval")
         edited = self.server.edit(handle_of(B))
         fresh = self.server.put(C, body=map_v1(), alias="City")
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         lines = kit.maps(group="default")
         self.assertEqual(self.lists(), 1)
         self.assertEqual(sorted(self.server.batches()[-1]),
@@ -161,7 +161,7 @@ class L05AnotherProcess(Case):
         self.server.clear()
         self.assertEqual(len(self.kit().maps(group="default")), 2)
         self.assertEqual(self.calls(), [], "the interval and the files are in the folder — nothing asked")
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         self.assertEqual(len(self.kit().maps(group="default")), 2)
         self.assertEqual(self.calls(), ["/v1/sdk/sync"], "what changed — once, no files")
 
@@ -282,7 +282,7 @@ class L09Retries(Case):
         kit.maps(group="default")
         transport, _ = self.flaky(99, "down")
         kit._wire._transport = transport
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         self.assertEqual(len(kit.maps(group="default")), 2)
         self.assertIn("cached_maps", [e.kind for e in self.events])
 
@@ -370,7 +370,7 @@ class L12UnmatchedPageOptions(Case):
         kit = self.kit(pages=[PageOptions("Events"), PageOptions("Nowhere")])
         with self.assertLogs("olssigo", "WARNING") as logs:
             kit.maps(group="grp_a")
-            later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+            later(self, past())
             kit.maps(group="default")
             logging.getLogger("olssigo").warning("end")
         self.assertEqual([m for m in logs.output if "PageOptions" in m], [])

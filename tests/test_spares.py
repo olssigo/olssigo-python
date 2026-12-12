@@ -8,7 +8,7 @@ import unittest
 from typing import Any, Dict, List
 from unittest import mock
 
-from fake_server import FakeServer, KEY, later, no_sleep
+from fake_server import FakeServer, KEY, later, past, no_sleep
 from gathered import gathered
 from olssigo import Olssigo, PageOptions, Verdict, errors, settings
 from test_units import MAIN, SELLER, SIDE, URL as SHOP, shop_html, shop_map
@@ -116,7 +116,7 @@ class K09NewerMap(Case):
         self.server.clear()
         self.assertEqual(kit.read(html_v2(), URL).verdict, "stale", "a read does not ask for a newer map")
         self.assertEqual(self.server.seen(), [])
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         refreshed = [e for e in kit.maps(group="default").events if e.kind == "map_refreshed"]
         self.assertEqual([e.data["map_id"] for e in refreshed], [newer["meta"]["id"]])
         res = kit.read(html_v2(), URL)

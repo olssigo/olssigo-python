@@ -19,9 +19,9 @@ import unittest
 from typing import Any, List
 from unittest import mock
 
-from fake_server import FakeServer, KEY, handle_of, later, no_sleep
+from fake_server import FakeServer, KEY, handle_of, later, past, no_sleep
 from gathered import gathered
-from olssigo import MemoryCache, Olssigo, PageOptions, PagerKind, settings
+from olssigo import MemoryCache, Olssigo, PageOptions, PagerKind
 from olssigo.engine import box_hash
 from olssigo.measure import text_hash
 from world import URL, html_v1, html_v2, map_v1, map_v2
@@ -139,7 +139,7 @@ class PG06OneCopy(Case):
             for _ in range(100):
                 kit.read(html_v1(), URL)
             self.assertEqual(made.call_count, 1)
-            later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+            later(self, past())
             kit.maps(group="default")                                    # a new snapshot
             kit.read(html_v1(), URL)
             self.assertEqual(made.call_count, 2)
@@ -232,7 +232,7 @@ class PG09PagedByTheScript(Case):
         kit = self.kit()
         self.assertNotEqual(kit.read(html_v1(), "https://board.example/list?page=2", page_no=2).verdict, "no_map")
         self.server.put("https://board.example/list?bbs=free&page=1", body=map_v1())
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         kit.maps(group="default")
         self.assertEqual(kit.read(html_v1(), "https://board.example/list?page=2", page_no=2).verdict, "no_map")
 

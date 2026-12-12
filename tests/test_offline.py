@@ -7,9 +7,10 @@ in batches, and waits the interval the server gives — kept in the cache folder
            `map_not_loaded`
     KT-03  `maps(group=…)` downloads only that group's current and spare files
     KT-04  within the interval nothing is asked — by this process or another on the same folder
-    KT-05  the server's `sync_after_seconds`, else `settings.SYNC_INTERVAL_SECONDS`
+    KT-05  the server's `sync_after_seconds`, else `settings.SYNC_INTERVAL_SECONDS` — give or take `SYNC_JITTER` of it
     KT-06  429: at the start with a kit → `throttled`, no wait · in the middle → wait and go on · first run, too long →
-           `ServerUnavailable`
+           `ServerUnavailable` · the next sync after a 429 is spread later, never sooner (the event says the server's
+           wait)
     KT-07  a new current map → `map_refreshed` in `maps().events`, and the next read uses it
     KT-08  a batch's `rest` goes next · `missing` leaves the list · a file with another id moves the line to it
     KT-09  the cache cleanup — old files go after `CACHE_KEEP_SECONDS`, files lines point at stay, a user's store too
@@ -23,19 +24,23 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
+import glob
 import json
 import os
 import pickle
+import shutil
 import tempfile
 import threading
 import unittest
 from typing import Any, Dict, List
 from unittest import mock
 
-from fake_server import FakeServer, KEY, handle_of, later, no_sleep
+from fake_server import FakeServer, KEY, handle_of, later, no_sleep, past, waited_out
 from gathered import gathered
 from olssigo import MemoryCache, Olssigo, errors, page_key, settings
-from olssigo.maps import _Kit
+import olssigo.maps
+from olssigo.maps import _after, _Kit
 from world import URL, captured, html_v1, html_v2, map_v1, map_v2
 
 URL2 = "https://board.example/notice"
@@ -156,7 +161,7 @@ class KT04Interval(Case):
         kit.maps(group="default")
         kit.maps(group="default")
         self.assertEqual(self.paths(), [])
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         self.kit().maps(group="default")
         self.assertEqual(self.paths(), ["/v1/sdk/sync"])
 
@@ -171,7 +176,7 @@ class KT05ServerInterval(Case):
         later(self, 600)
         self.kit().maps(group="default")
         self.assertEqual(self.paths(), [], "900 seconds from the server — not 300")
-        later(self, 901)
+        later(self, past(900))
         self.kit().maps(group="default")
         self.assertEqual(self.paths(), ["/v1/sdk/sync"])
 
@@ -184,9 +189,22 @@ class KT05ServerInterval(Case):
             later(self, 40)
             self.kit().maps(group="default")
             self.assertEqual(self.paths(), [])
-            later(self, 51)
+            later(self, past(50.0))
             self.kit().maps(group="default")
         self.assertEqual(self.paths(), ["/v1/sdk/sync"])
+
+    def test_KT05_spread(self) -> None:
+        """Clients that synced at the same moment do not stay in step: the wait is spread both ways, with the server's
+        interval and without it."""
+        for answer, interval in (({"sync_after_seconds": 900}, 900.0), ({}, settings.SYNC_INTERVAL_SECONDS)):
+            with self.subTest(interval=interval):
+                least, most = interval * (1 - settings.SYNC_JITTER), interval * (1 + settings.SYNC_JITTER)
+                with mock.patch("olssigo.wire._draw", min):
+                    self.assertEqual(_after(answer), least)
+                with mock.patch("olssigo.wire._draw", max):
+                    self.assertEqual(_after(answer), most)
+                for _ in range(20):
+                    self.assertTrue(least <= _after(answer) <= most)
 
 
 class KT06TooManyRequests(Case):
@@ -194,7 +212,8 @@ class KT06TooManyRequests(Case):
     def test_KT06_at_the_start_with_a_kit(self) -> None:
         current = self.server.put(URL, body=map_v1())
         self.kit().maps(group="default")
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        throttled = past()
+        later(self, throttled)
         self.server.fail(429, path="/v1/sdk/sync", exact=True, headers={"Retry-After": "45"})
         kit = self.kit()
         lines = kit.maps(group="default")
@@ -203,10 +222,10 @@ class KT06TooManyRequests(Case):
         self.assertEqual(event.data["retry_after"], 45.0)
         self.sleep.assert_not_called()
         self.server.clear()
-        later(self, settings.SYNC_INTERVAL_SECONDS + 30)
+        later(self, throttled + 44)
         self.kit().maps(group="default")
         self.assertEqual(self.paths(), [], "Retry-After is kept in the folder")
-        later(self, settings.SYNC_INTERVAL_SECONDS + 47)
+        later(self, throttled + 45 * (1 + settings.RETRY_JITTER) + 1)
         self.kit().maps(group="default")
         self.assertEqual(self.paths(), ["/v1/sdk/sync"])
 
@@ -223,8 +242,34 @@ class KT06TooManyRequests(Case):
             return original(path, query, headers, **kw)
         self.server.answer = answer  # type: ignore[method-assign]
         self.assertEqual({m.map_id for m in self.kit().maps(group="default")}, made)
-        self.assertIn(mock.call(7.0), self.sleep.call_args_list)
+        self.assertTrue(waited_out(self.sleep, 7.0), self.sleep.call_args_list)
         self.assertEqual(asked[1], asked[2], "the same page again")
+
+    def throttled(self, start: float, draw: Any) -> Any:
+        """(now, the next sync's time, the `throttled` event) for a 429 with `Retry-After: 45` on a kit loaded at
+        `start` — the random draw pinned to `draw` (`min` · `max`), or as it is (None)."""
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        later(self, start)
+        self.kit(cache=folder).maps(group="default")
+        later(self, start + past())
+        now = olssigo.maps.time()
+        self.server.fail(429, path="/v1/sdk/sync", exact=True, headers={"Retry-After": "45"})
+        with mock.patch("olssigo.wire._draw", draw) if draw else contextlib.nullcontext():
+            lines = self.kit(cache=folder).maps(group="default")
+        (event,) = [e for e in lines.events if e.kind == "throttled"]
+        (state,) = glob.glob(os.path.join(folder, "**", "sync*"), recursive=True)
+        with open(state, encoding="utf-8") as f:
+            return now, json.load(f)["sync_after"], event
+
+    def test_KT06_the_next_sync_never_sooner(self) -> None:
+        self.server.put(URL, body=map_v1())
+        most = 45 * (1 + settings.RETRY_JITTER)
+        for i, (draw, low, high) in enumerate(((min, 45, 45), (max, most, most), (None, 45, most))):
+            with self.subTest(draw=draw):
+                now, after, event = self.throttled(10 * i * past(), draw)
+                self.assertTrue(now + low <= after <= now + high, (now, after))
+                self.assertEqual(event.data["retry_after"], 45.0, "the server's wait")
 
     def test_KT06_first_run_and_too_long(self) -> None:
         self.server.put(URL, body=map_v1())
@@ -241,7 +286,7 @@ class KT07Refreshed(Case):
         kit = self.kit()
         self.assertEqual([e.kind for e in kit.maps(group="default").events], [])
         newer = self.server.put(URL, body=map_v2(), extracted_at="2026-11-05T00:00:00Z")
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         (event,) = kit.maps(group="default").events
         self.assertEqual((event.kind, event.data), ("map_refreshed", {"previous_map_id": old["meta"]["id"],
                                                                       "map_id": newer["meta"]["id"]}))
@@ -279,7 +324,7 @@ class KT09Cleanup(Case):
         kit = self.kit()
         kit.maps(group="default")
         edited = self.server.edit(URL[len("https://"):])
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         kit.maps(group="default")
         self.assertIn(first["meta"]["id"], self.files(), "written less than CACHE_KEEP_SECONDS ago — kept")
         later(self, settings.CACHE_KEEP_SECONDS + 2 * settings.SYNC_INTERVAL_SECONDS)

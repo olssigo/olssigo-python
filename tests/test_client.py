@@ -13,7 +13,7 @@ import olssigo
 from olssigo import Olssigo, settings
 from olssigo.events import Event
 from olssigo.errors import KeyRejected, ServerUnavailable
-from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, no_sleep
+from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, past, no_sleep, waited_out
 from gathered import gathered
 
 #: Any page — the fake server's plain maps extract nothing; these tests look at which map read it.
@@ -93,7 +93,7 @@ class TheList(Case):
         self.server.delete("a.example/b")                                                      # map: null
         edited = self.server.edit("a.example/c")                                               # an edit
         d = self.server.put("https://a.example/d")                                             # a new page
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         lines = kit.maps(group="default")
         self.assertEqual(self.ids(lines), {newer["meta"]["id"], edited["meta"]["id"], d["meta"]["id"]})
         listed = self.lists()
@@ -128,7 +128,7 @@ class TheList(Case):
         kit.maps(group="default")
         self.server.epoch += 1
         y = self.server.put("https://a.example/y")
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         self.assertIn(y["meta"]["id"], self.ids(kit.maps(group="default")))
 
     def test_gzip_answers(self) -> None:
@@ -166,7 +166,7 @@ class TooManyRequests(Case):
         self.server.put("https://a.example/x")
         self.server.fail(429, path="/v1/sdk/sync", exact=True, headers={"Retry-After": "7"})
         self.assertEqual(len(self.kit().maps(group="default")), 1)
-        self.assertIn(mock.call(7.0), self.sleep.call_args_list)
+        self.assertTrue(waited_out(self.sleep, 7.0), self.sleep.call_args_list)
 
     def test_header_less_429s_mixed_in_still_finish(self) -> None:
         urls = [f"https://a.example/p{i}" for i in range(6)]
@@ -176,9 +176,12 @@ class TooManyRequests(Case):
             kit = self.kit()
             kit.maps(group="default")
             self.assertEqual({kit.read(HTML, url).map_id for url in urls}, made)
-        backoff = [c.args[0] for c in self.sleep.call_args_list if c.args[0] >= settings.RATE_LIMIT_BACKOFF_SECONDS]
-        self.assertEqual(backoff, [settings.RATE_LIMIT_BACKOFF_SECONDS * 2 ** i for i in range(3)],
-                         "no growing backoff")
+        backoff = [c.args[0] for c in self.sleep.call_args_list]           # no pacing: every wait is a backoff
+        base = [settings.RATE_LIMIT_BACKOFF_SECONDS * 2 ** i for i in range(3)]
+        self.assertEqual(len(backoff), len(base), backoff)
+        for wait, b in zip(backoff, base, strict=True):
+            self.assertTrue(b * (1 - settings.RETRY_JITTER) <= wait <= b * (1 + settings.RETRY_JITTER),
+                            f"no growing backoff: {backoff}")
 
     def test_429_that_does_not_stop_raises(self) -> None:
         self.server.put("https://a.example/x")
@@ -254,7 +257,7 @@ class Errors(Case):
         made = {self.server.put(f"https://a.example/p{i}")["meta"]["id"] for i in range(2)}
         self.kit().maps(group="default")
         self.server.stop()
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         lines = self.kit().maps(group="default")
         self.assertEqual(self.ids(lines), made)
         self.assertEqual(len(self.warnings), 1)
@@ -267,7 +270,7 @@ class Errors(Case):
         made = self.server.put("https://a.example/x")
         self.kit().maps(group="default")
         self.server.stop()
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         kit = self.kit()                                         # another process: loads — no answer, the cache
         kit.maps(group="default")
         self.assertEqual(kit.read(HTML, "https://a.example/x").map_id, made["meta"]["id"])
@@ -277,7 +280,7 @@ class Errors(Case):
         self.server.put("https://a.example/x")
         Olssigo(KEY, base_url=self.server.url, cache=self.cache).maps(group="default")
         self.server.fail(502, path="/v1/sdk/sync", exact=True, times=settings.SERVER_RETRIES + 1)
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         with self.assertLogs("olssigo", "WARNING") as logged:
             Olssigo(KEY, base_url=self.server.url, cache=self.cache).maps(group="default")
         self.assertEqual(len(logged.output), 1)
@@ -365,7 +368,7 @@ class FindByAddress(Case):
         fresh = self.server.put("https://forum.example.com/index.php?mid=qna")
         self.assertEqual(kit.read(HTML, "https://forum.example.com/index.php?mid=qna").map_id, self.index["meta"]["id"],
                          "a read does not ask for the list")
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         kit.maps(group="default")
         found = kit.read(HTML, "https://forum.example.com/index.php?mid=qna")
         self.assertEqual(found.map_id, fresh["meta"]["id"])
@@ -409,7 +412,7 @@ class Groups(Case):
         self.server.move("g.example/p3", DEFAULT_GROUP)    # went out
         p2 = self.server.edit("g.example/p2")              # changed inside
         p4 = self.server.put("https://g.example/p4")       # a new page outside
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         lines = kit.maps(group="grp_a")
         self.assertEqual(self.ids(lines), self.ids_of(self.p1, p2))
         self.assertNotIn(p4["meta"]["id"], self.ids(lines))
@@ -423,7 +426,7 @@ class Groups(Case):
         self.assertEqual(self.ids(kit.maps(group="grp_a")), self.ids_of(self.p2, self.p3))
         self.server.reparent("grp_b", None)
         self.server.clear()
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         self.assertEqual(self.ids(kit.maps(group="grp_a")), self.ids_of(self.p2))
         self.assertEqual(self.server.bodies_fetched(), [])
 

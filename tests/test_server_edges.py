@@ -10,6 +10,9 @@ once, the screens kept for rebuilds, and maps newer than this SDK reads.
   with a spare this SDK reads when there is one, and never an exception (but for a map file you pass).
 - SD-05 — the result types import from `olssigo`; `spares` is True or False; a Page ID that names no page leaves the
   address empty; `revert()` gives a `MapLine`. (The examples' process pool and robots.txt: `test_examples`.)
+- SD-06 — the waits before a request is sent again are spread at random (`RETRY_JITTER`), so clients that failed
+  together do not come back together; a server's `Retry-After` is only lengthened, and judged against
+  `RETRY_AFTER_MAX_SECONDS` before the spread.
 """
 
 from __future__ import annotations
@@ -375,6 +378,73 @@ class SD05Surface(Case):
         self.assertEqual(back.to_dict()["events"][0]["kind"], "map_reverted")
         (line,) = kit.maps(group="default")
         self.assertEqual({k: v for k, v in back.to_dict().items() if k != "events"}, line.to_dict())
+
+
+
+class SD06SpreadWaits(Case):
+
+    def setUp(self) -> None:
+        super().setUp()
+        paced = mock.patch.object(settings, "BODY_FETCH_INTERVAL_SECONDS", 0.0)    # only the retry waits are asked
+        paced.start()
+        self.addCleanup(paced.stop)
+
+    def waits(self, run: Callable[[], Any], draw: Any = None) -> List[float]:
+        """The waits `run` asks for — with chance as it is, or with the random draw at its lowest (`min`) or highest
+        (`max`)."""
+        self.sleep.reset_mock()
+        if draw is None:
+            run()
+        else:
+            with mock.patch("olssigo.wire._draw", lambda low, high: draw(low, high)):
+                run()
+        return [c.args[0] for c in self.sleep.call_args_list]
+
+    def check(self, run: Callable[[], Any], low: List[float], high: List[float]) -> None:
+        self.assertEqual(self.waits(run, min), low)
+        self.assertEqual(self.waits(run, max), high)
+        for _ in range(20):
+            waits = self.waits(run)
+            self.assertEqual(len(waits), len(low))
+            for wait, least, most in zip(waits, low, high, strict=True):
+                self.assertTrue(least <= wait <= most, (least, wait, most))
+
+    def loaded(self) -> None:
+        self.assertEqual(len(self.kit(loaded=False, cache=MemoryCache()).maps(group="default")), 1)
+
+    def test_SD06_after_a_5xx(self) -> None:
+        def run() -> None:
+            self.server.fail(503, path="/v1/sdk/maps/batch", exact=True, times=settings.SERVER_RETRIES)
+            self.loaded()
+        base = [settings.SERVER_RETRY_SECONDS * 2 ** i for i in range(settings.SERVER_RETRIES)]
+        jitter = settings.RETRY_JITTER
+        self.check(run, [b * (1 - jitter) for b in base], [b * (1 + jitter) for b in base])
+
+    def test_SD06_after_a_429_without_retry_after(self) -> None:
+        def run() -> None:
+            self.server.fail(429, path="/v1/sdk/maps/batch", exact=True, code=None)
+            self.loaded()
+        base = settings.RATE_LIMIT_BACKOFF_SECONDS
+        self.check(run, [base * (1 - settings.RETRY_JITTER)], [base * (1 + settings.RETRY_JITTER)])
+
+    def test_SD06_never_sooner_than_retry_after(self) -> None:
+        def run() -> None:
+            self.server.fail(429, path="/v1/sdk/sync", exact=True, headers={"Retry-After": "10"})
+            self.loaded()
+        self.check(run, [10.0], [10.0 * (1 + settings.RETRY_JITTER)])
+
+    def test_SD06_the_longest_retry_after_is_judged_before_the_spread(self) -> None:
+        longest = settings.RETRY_AFTER_MAX_SECONDS
+
+        def run(seconds: float) -> Callable[[], None]:
+            def go() -> None:
+                self.server.fail(429, path="/v1/sdk/sync", exact=True, headers={"Retry-After": f"{seconds:g}"})
+                self.loaded()
+            return go
+        self.assertEqual(self.waits(run(longest), max), [longest * (1 + settings.RETRY_JITTER)], "waited as before")
+        with self.assertRaises(errors.ServerUnavailable):
+            self.waits(run(longest + 1), min)
+        self.sleep.assert_not_called()
 
 
 if __name__ == "__main__":

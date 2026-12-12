@@ -6,6 +6,7 @@ import email.utils
 import gzip
 import http.client
 import json
+import random
 import threading
 from time import monotonic, sleep, time
 from typing import Any, Callable, Mapping, Optional, Tuple, cast
@@ -153,17 +154,16 @@ class _Wire:
             if status == 422 and code == "validation_failed" and _detail_field(raw) == "units":
                 raise _Coded(status, "unknown_units", path)      # a unit key the server's map no longer reads
             if status == 429:
-                wait = _retry_after(answer_headers)
-                if wait is None:
-                    wait = settings.RATE_LIMIT_BACKOFF_SECONDS * (2 ** retries)
+                asked = _retry_after(answer_headers)
+                wait = settings.RATE_LIMIT_BACKOFF_SECONDS * (2 ** retries) if asked is None else asked
                 if not patient:
                     raise _Throttled(wait)
                 if retries >= settings.RATE_LIMIT_RETRIES:
                     raise ServerUnavailable(f"The map server kept answering 429 (too many requests) for {path}.")
-                if wait > settings.RETRY_AFTER_MAX_SECONDS:
+                if wait > settings.RETRY_AFTER_MAX_SECONDS:     # judged on what was asked, before the spread
                     raise ServerUnavailable(f"The map server asked to wait {wait:.0f}s (429) for {path}.")
                 retries += 1
-                sleep(wait)
+                sleep(_spread(wait) if asked is None else _later(wait))
                 continue
             _refused(status, code, path)
             try:
@@ -173,7 +173,7 @@ class _Wire:
 
     @staticmethod
     def _again(tried: int) -> int:
-        sleep(settings.SERVER_RETRY_SECONDS * (2 ** tried))
+        sleep(_spread(settings.SERVER_RETRY_SECONDS * (2 ** tried)))
         return tried + 1
 
     def _pace(self) -> None:
@@ -194,6 +194,23 @@ class _Wire:
             raise ServerUnavailable(f"The map server did not answer: {err}") from None
         answer_headers = _Headers(answer_headers or {})
         return status, answer_headers, _body(answer_headers, raw or b"")
+
+
+def _draw(low: float, high: float) -> float:
+    """A random number from `low` to `high` — the one place the retry waits take chance from."""
+    return random.uniform(low, high)
+
+
+def _spread(seconds: float, share: Optional[float] = None) -> float:
+    """`seconds` give or take `share` of it (`settings.RETRY_JITTER` when not given) — clients that failed together
+    come back apart."""
+    share = settings.RETRY_JITTER if share is None else share
+    return seconds * _draw(1.0 - share, 1.0 + share)
+
+
+def _later(seconds: float) -> float:
+    """`seconds` or up to `settings.RETRY_JITTER` of it more — never sooner than the server asked."""
+    return seconds * _draw(1.0, 1.0 + settings.RETRY_JITTER)
 
 
 def _refused(status: int, code: Optional[str], path: str) -> None:

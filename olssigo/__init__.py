@@ -13,7 +13,7 @@ The SDK never fetches and never runs a loop: your code fetches, stores and sched
 says whether the map still fits (`page.verdict`).
 """
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 from olssigo import errors  # noqa: E402
 

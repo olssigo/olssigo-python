@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from fake_server import FakeServer, KEY, handle_of, later, no_sleep
+from fake_server import FakeServer, KEY, handle_of, later, past, no_sleep
 from gathered import gathered
 from olssigo import AutoReplace, MemoryCache, Olssigo, PageOptions, RebuildReason, errors, settings
 from olssigo.rescan import rescan_spec
@@ -295,7 +295,7 @@ class K34Resume(Case):
         rid = self.open_one()
         self.server.finish_rescan(rid, map_v2())
         self.server.put(URL, body=map_v3(), extracted_at="2026-11-20T00:00:00Z")   # rescanned in the extension
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         kit = self.kit(auto_replace=AutoReplace.ALWAYS)
         result = kit.rebuild(NoBrowser())
         self.assertEqual((result.reason, result.resumed), (RebuildReason.INTERVAL, False))
@@ -353,7 +353,7 @@ class K34Resume(Case):
         first, second = self.kit(), self.kit()               # one cache folder
         self.assertEqual(first.rebuild(NoBrowser()).status, "failed")
         self.server._changed(handle_of(URL))                 # the server sends the same line (same id) again
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         before = len(self.server.seen("/v1/sdk/sync"))
         second.maps(group="default")
         (changes,) = self.server.seen("/v1/sdk/sync")[before:]

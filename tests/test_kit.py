@@ -17,7 +17,7 @@ from typing import Any, Dict, List
 from unittest import mock
 
 import olssigo
-from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, no_sleep
+from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, past, no_sleep
 from support import PROJECT
 from gathered import gathered
 from olssigo import FetchMode, Olssigo, Thresholds, errors, settings
@@ -668,7 +668,7 @@ class T20AddressesFromTheMaps(Case):
         self.assertEqual(got, {handle_of(URL): ("stale", RebuildStatus.READY),
                                handle_of(URL2): ("stale", RebuildStatus.REPLACED)})
         self.server.put("https://board.example/events", body=map_v1(), group="grp_city")   # scanned in the extension
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)                            # the next round, minutes later
+        later(self, past())                            # the next round, minutes later
         self.assertIn("https://board.example/events", [m.url for m in kit.maps(group="grp_city")],
                       "the next round has the new page")
 

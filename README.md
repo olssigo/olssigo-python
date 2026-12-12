@@ -551,7 +551,7 @@ pages = olssigo.maps(group="grp_city")   # only this group (and its subgroups)
 | `wait` | `0` | seconds `rebuild()` waits for the server; `0` returns `pending`, and the next `rebuild()` takes it up |
 | `rebuild_every` | one day | how often a page may be rebuilt — `timedelta`, seconds, or `None` for no limit (above) |
 | `retry_unrepaired_every` | 30 days | when a unit a rebuild could not fix is sent again — `timedelta`, seconds, or `None` for only with `force=True` (above) |
-| `base_url` · `transport` · `timeout` · `thresholds` | | another server, your HTTP client, the verdict's thresholds (`Thresholds(...)`) |
+| `base_url` · `transport` · `timeout` · `thresholds` | | another server (use `https://` — a plain `http://` one logs a warning), your HTTP client, the verdict's thresholds (`Thresholds(...)`) |
 
 `PageOptions` sets the same defaults for one page, plus `url` (where to fetch it), `units` (read only these — above,
 "Reading only some units") and `extra` (your own values, returned as `m.options.extra`). A call's argument wins over `PageOptions`, which wins over `Olssigo(...)`. A `PageOptions` that

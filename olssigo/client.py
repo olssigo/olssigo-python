@@ -195,7 +195,8 @@ class Olssigo:
 
     Args:
         api_key: Your API key (required; never read from the environment).
-        base_url: Another server, e.g. a local stack.
+        base_url: Another server, e.g. a local stack. Use `https://` — an `http://` one beyond this machine or a
+            local network sends the key unencrypted and logs a warning.
         cache: Where maps are kept — `~/.olssigo` by default, a folder (text or `os.PathLike`), `MemoryCache()` for
             nothing on disk, or any object with `get` · `put` · `delete` holding JSON values.
         transport: Your HTTP function, `(method, url, headers, body, timeout) -> (status, headers, body)`.
@@ -239,11 +240,14 @@ class Olssigo:
         if not isinstance(api_key, str):
             raise TypeError(f"api_key is a string, not {type(api_key).__name__}")
         url = (base_url or settings.API_URL).rstrip("/")
-        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme not in ("http", "https"):
             raise ValueError(f"base_url must be an http(s) URL, not {url!r}")
         cache = _store(cache)
         self.base_url = url
         self.log_level = _log_level(log_level)
+        if parts.scheme == "http" and not settings.LOCAL_HOSTS.fullmatch(parts.hostname or ""):
+            self._warning("olssigo: base_url uses http:// — your API key is sent unencrypted. Use https://.")
         self.raise_on = _verdicts(raise_on)
         self.spares = _flag(spares, "spares")
         self.pagination = _flag(pagination, "pagination")

@@ -12,10 +12,9 @@ import os
 import tempfile
 import unittest
 import urllib.parse
-from unittest import mock
 from typing import Any, List
 
-from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, no_sleep
+from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, past, no_sleep, waited_out
 from support import PROJECT
 from olssigo import DiskCache, LogLevel, MemoryCache, Olssigo, PageOptions, errors, settings
 from olssigo.errors import ServerUnavailable
@@ -105,13 +104,13 @@ class Y03NextRun(Case):
         self.assertEqual(len(kit.maps(group="default")), 1)
         self.assertEqual(self.paths(), [], "within the interval kept in the folder, with every file there")
         fresh = self.server.put(B, body=map_v1(), alias="Events")
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         self.assertIn(B, [m.url for m in kit.maps(group="default")])
         self.assertEqual(self.syncs(), 1)
         self.assertEqual(self.server.batches(), [[fresh["meta"]["cause"]["job_id"]]], "only the new file")
         self.server.clear()
         self.server.move(handle_of(A), "grp_a")
-        later(self, 2 * settings.SYNC_INTERVAL_SECONDS + 2)
+        later(self, 2 * past())
         self.assertEqual([m.url for m in kit.maps(group="grp_a")], [A])
         self.assertEqual(self.paths(), ["/v1/sdk/sync", "/v1/sdk/sync"], "a move downloaded a file")
         self.assertEqual(self.server.first_lists(), [{"group": "grp_a"}], "the changes, then grp_a's list")
@@ -151,7 +150,7 @@ class Y05NoAnswer(Case):
         self.server.put(A, body=map_v1())
         self.kit().maps(group="default")
         self.server.stop()
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         with self.assertLogs("olssigo", "WARNING") as logs:
             lines = self.kit().maps(group="default")
         self.assertEqual(len(lines), 1)
@@ -279,7 +278,7 @@ class Y12PastTheMinuteLimit(Case):
         self.assertEqual(len(lines), 2000)
         self.assertEqual(len({m.url for m in lines}), 2000)
         self.assertEqual(self.syncs(), 8, "seven answers and one refused sync")
-        self.assertIn(mock.call(60.0), self.sleep.call_args_list, "the 429 was not waited out")
+        self.assertTrue(waited_out(self.sleep, 60.0), "the 429 was not waited out")
         self.assertLessEqual(60.0, settings.RETRY_AFTER_MAX_SECONDS)
 
 
@@ -354,7 +353,7 @@ class Y13Targets(Case):
         kit.maps(group="grp_b")
         kit.maps(page_ids=[self.page_id(url_of(3))])
         self.assertEqual(self.server.change_syncs(), 0)
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         kit.maps(group="grp_a")
         kit.maps(group="grp_b")
         kit.maps(page_ids=[self.page_id(url_of(3))])
@@ -367,16 +366,16 @@ class Y13Targets(Case):
         self.server.move(handle_of(url_of(2)), "grp_a")                     # came in from grp_b
         self.server.move(handle_of(url_of(1)), "grp_b")                     # went out
         fresh = self.server.put(url_of(2), body=map_v1(), extracted_at="2026-11-05T00:00:00Z")   # scanned again
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         lines = kit.maps(group="grp_a")
         self.assertEqual(self.urls(lines), [url_of(2)])
         self.assertEqual(lines[0].map_id, fresh["meta"]["id"])
         self.assertEqual(kit.read(html_v1(), url_of(1)).verdict, "no_map", "a page that went out is still read")
         self.assertEqual(self.server.first_lists(), [{"group": "grp_a"}], "the changes came without a list")
         kit.maps(group="grp_b")
-        later(self, 2 * settings.SYNC_INTERVAL_SECONDS + 2)
+        later(self, 2 * past())
         again = self.server.put(url_of(2), body=map_v1(), extracted_at="2026-11-06T00:00:00Z")
-        later(self, 3 * settings.SYNC_INTERVAL_SECONDS + 3)
+        later(self, 3 * past())
         refreshed = kit.maps(group="grp_a")
         (event,) = [e for e in refreshed.events if e.kind == "map_refreshed"]
         self.assertEqual((event.page_id, event.data["map_id"]), (self.page_id(url_of(2)), again["meta"]["id"]))
@@ -387,11 +386,11 @@ class Y13Targets(Case):
         self.server.add_group("grp_sub", "Sub", parent_id="grp_b")
         self.server.put(url_of(4), body=map_v1(), group="grp_sub")
         self.server.reparent("grp_sub", "grp_a")                           # its pages are not changes of grp_a's
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         self.assertEqual(self.urls(kit.maps(group="grp_a")), [url_of(1), url_of(4)])
         self.assertEqual(self.server.first_lists(), [{"group": "grp_a"}, {"group": "grp_a"}])
         self.server.reparent("grp_sub", "grp_b")
-        later(self, 2 * settings.SYNC_INTERVAL_SECONDS + 2)
+        later(self, 2 * past())
         self.assertEqual(self.urls(kit.maps(group="grp_a")), [url_of(1)], "a subgroup moved away stayed")
 
     def test_Y13_processes_sharing_a_folder_keep_each_others_lines(self) -> None:
@@ -411,7 +410,7 @@ class Y13Targets(Case):
             self.server.groups = [g for g in self.server.groups if g["id"] != "grp_b"]
             self.server.rev += 1
             self.server._member(handle_of(url_of(2)), DEFAULT_GROUP)
-        later(self, settings.SYNC_INTERVAL_SECONDS + 1)
+        later(self, past())
         with self.assertRaises(ValueError):
             kit.maps(group="grp_b")
         self.assertEqual(kit.read(html_v1(), url_of(2)).verdict, "no_map")

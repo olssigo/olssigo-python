@@ -20,7 +20,7 @@ from olssigo.events import Event
 from olssigo.page_key import base_of, find as find_page, page_base
 from olssigo.reader import newer_version
 from olssigo.store import _LAYOUT
-from olssigo.wire import _BadCursor, _NotFound, _Throttled
+from olssigo.wire import _BadCursor, _later, _NotFound, _spread, _Throttled
 
 # ── What the client gives back ──────────────────────────────────────────────────────────────────────────────────────
 @dataclass(frozen=True)
@@ -451,7 +451,7 @@ class _Maps:
                     self._changes(state)
                     synced = True
                 except _Throttled as throttled:
-                    state["sync_after"] = now + throttled.seconds
+                    state["sync_after"] = now + _later(throttled.seconds)     # never sooner than the server asked
                     changed = True
                     self._client._event("throttled", None, (f"the server asked to wait {throttled.seconds:.0f}s — the "
                                                             "maps already loaded are used",),
@@ -822,11 +822,12 @@ class _Maps:
 
 
 def _after(answer: Mapping[str, Any]) -> float:
-    """The answer's `sync_after_seconds`, else the default."""
+    """The answer's `sync_after_seconds`, else the default — give or take `settings.SYNC_JITTER` of it, so clients
+    that synced at the same moment do not stay in step."""
     after = answer.get("sync_after_seconds")
     if not isinstance(after, (int, float)) or isinstance(after, bool) or after <= 0:
-        return settings.SYNC_INTERVAL_SECONDS
-    return float(after)
+        after = settings.SYNC_INTERVAL_SECONDS
+    return _spread(float(after), settings.SYNC_JITTER)
 
 
 def _batch(answer: Any, chunk: List[str]) -> Tuple[List[Tuple[str, Dict[str, Any]]], List[str], List[str]]:

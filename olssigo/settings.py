@@ -40,6 +40,10 @@ LIST_HEADERS = True
 # ── Talking to the server ────────────────────────────────────────────────────────────────────────────────────────
 #: The Olssigo API (`Olssigo(base_url=)` overrides it; no environment variables are read).
 API_URL = "https://api.olssigo.com"
+#: Hosts an `http://` `base_url` may name without a warning (the key travels unencrypted only on this machine or a
+#: local network): localhost · 127.0.0.1 · ::1, a name with no dot (a container's service name), and names ending in
+#: `.localhost` · `.test` · `.invalid`. Matched whole against the lowercased host.
+LOCAL_HOSTS = re.compile(r"localhost|127\.0\.0\.1|::1|[^.:]+|.+\.(?:localhost|test|invalid)")
 #: Seconds to wait for one server answer.
 HTTP_TIMEOUT_SECONDS = 30.0
 #: Seconds between two map-file download requests, so a large first load does not exhaust the shared server throttle.
@@ -58,6 +62,9 @@ RETRY_AFTER_MAX_SECONDS = 120.0
 #: Seconds before `maps()` asks the server for changes again, when the server does not say (`sync_after_seconds`).
 #: Kept in the cache folder, so every process sharing it waits the same.
 SYNC_INTERVAL_SECONDS = 300.0
+#: Share of the wait before the next sync (the server's or the one above) added or taken away at random (0.1 → 0.9 to
+#: 1.1 times), so clients that synced at the same moment do not stay in step.
+SYNC_JITTER = 0.1
 #: Number of map files downloaded at once from which `maps()` logs an info line.
 MAPS_DOWNLOAD_LOG_MIN = 10
 #: Map cache folder when `cache=` is not given; safe to delete.
@@ -70,6 +77,10 @@ CACHE_KEEP_SECONDS = 86400.0
 SERVER_RETRIES = 2
 #: Seconds before the first GET retry; doubles on each further retry.
 SERVER_RETRY_SECONDS = 1.0
+#: Share of a retry wait added or taken away at random (0.5 → 0.5 to 1.5 times the wait), so clients that failed at
+#: the same moment do not all come back at the same moment. A server's `Retry-After` is only lengthened (1 to 1.5
+#: times), never shortened.
+RETRY_JITTER = 0.5
 #: Log level of each event kind.
 EVENT_LEVELS = {
     "rescan_failed": "error",

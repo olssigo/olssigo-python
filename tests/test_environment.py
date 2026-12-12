@@ -153,6 +153,31 @@ class K23Settings(Case):
             kit.rebuild(captured(html_v2()), auto_replace="sometimes")
 
 
+class K27PlainHttp(Case):
+    """An `http://` server beyond this machine or a local network sends the key unencrypted: one warning when the
+    Olssigo is made — not refused (local stacks and test servers use http)."""
+
+    LINE = "olssigo: base_url uses http:// — your API key is sent unencrypted. Use https://."
+
+    def test_K27_warned_once(self) -> None:
+        for url in ("http://example.com", "http://api.example.com:8080/v1", "http://EXAMPLE.COM",
+                    "http://[2001:db8::1]:8080", "http://127.0.0.1.example.com", "http://example.localhost.com"):
+            with self.subTest(url), self.assertLogs("olssigo", "WARNING") as logs:
+                Olssigo(KEY, base_url=url)
+            self.assertEqual(logs.output, [f"WARNING:olssigo:{self.LINE}"])
+
+    def test_K27_local_and_https_are_quiet(self) -> None:
+        for url in ("https://example.com", "http://127.0.0.1:9", "http://localhost:8080", "http://[::1]:8080",
+                    "http://api:8080", "http://x.invalid", "http://a.localhost", "http://box.test",
+                    "http://BOX.TEST", self.server.url):
+            with self.subTest(url), self.assertNoLogs("olssigo", "INFO"):
+                Olssigo(KEY, base_url=url)
+
+    def test_K27_log_level_off_is_quiet(self) -> None:
+        with self.assertNoLogs("olssigo", "INFO"):
+            Olssigo(KEY, base_url="http://example.com", log_level="off")
+
+
 class K24Threads(Case):
 
     def test_K24_eight_threads_one_olssigo(self) -> None:

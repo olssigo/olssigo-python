@@ -800,6 +800,19 @@ def no_sleep(case: Any) -> mock.MagicMock:
     return fake
 
 
+def waited_out(sleep: mock.MagicMock, seconds: float) -> bool:
+    """Some wait asked for honours a server's `Retry-After` of `seconds`: no sooner, and at most the spread later."""
+    return any(seconds <= c.args[0] <= seconds * (1 + settings.RETRY_JITTER) for c in sleep.call_args_list)
+
+
+def past(interval: Optional[float] = None) -> float:
+    """Seconds after a sync by which the next one is due however the spread fell: `interval` (the server's
+    `sync_after_seconds`; the settings' interval when not given) at its longest (`settings.SYNC_JITTER`), and one
+    more."""
+    interval = settings.SYNC_INTERVAL_SECONDS if interval is None else interval
+    return interval * (1 + settings.SYNC_JITTER) + 1
+
+
 def later(case: Any, seconds: float) -> None:
     """The SDK's clocks run `seconds` ahead from now on, for the rest of the test."""
     import time as real
