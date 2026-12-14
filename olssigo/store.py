@@ -56,7 +56,7 @@ class _Cache:
                 raise
             with self._lock:
                 if isinstance(self.store, DiskCache):
-                    self._warn(f"olssigo: cannot write the cache folder {self.store.root} ({err.strerror or err}) — "
+                    self._warn(f"cannot write the cache folder {self.store.root} ({err.strerror or err}) — "
                                "maps are kept in memory for this run; pass cache= a folder you can write")
                     self.store = MemoryCache()
             self.store.put(name, value)

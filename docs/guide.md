@@ -6,7 +6,7 @@ is found and rebuilt, paging, and the cache folder.
 ## Four parts
 
 ```
-Olssigo(api_key, …)                      the connection: the key, the cache, the log
+Olssigo(api_key, …)                      the connection: the key, the cache
   .group(id, rules=Rules(…)) → PageSet   the pages of a group, read by your rules     (.pages([page ids]) the same)
       for page in pages: Page            one page: url · hints · scan — before you fetch
           page.read(…) → Reading         the verdict, the rows, the problems, what to try next
@@ -173,10 +173,10 @@ What reading with the map gives, to make your tables or choose units before the 
 
 In `fields`: `off` and `off_by` say whether a field is turned off and why — None (on), `"map"` (turned off in the
 extension by hand), `"rule:small_images"` · `"rule:constant_fields"` · `"rule:action_fields"` · `"rule:hidden_fields"`
-(by a rule — the map's, or yours), or `"fields_off"` (`FieldRules(off=…)`). `role` is `title` · `value` · `body` (None for the record's
-main link); `fill_scan` · `hidden_scan` the share of records with a value · with a hidden value at the scan;
-`same_in_all` whether one value was in every record; `image_size` `icon` · `avatar` · `larger` for image fields. None
-where the scan did not say.
+(by a rule — the map's, or yours), or `"fields_off"` (`FieldRules(off=…)`). `role` is `title` · `value` · `body`
+(None for the record's main link); `fill_scan` · `hidden_scan` the share of records with a value · with a hidden
+value at the scan; `same_in_all` whether one value was in every record; `image_size` `icon` · `avatar` · `larger` for
+image fields. None where the scan did not say.
 
 `place` is a snapshot from the scan's window, not where the unit is now: a rectangle around its records in document
 pixels (`x` · `y` · `width` · `height`), the document's and the window's size then, and the shares worked out from

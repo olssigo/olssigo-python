@@ -129,7 +129,7 @@ class K27PlainHttp(Case):
     """An `http://` server beyond this machine or a local network sends the key unencrypted: one warning when the
     Olssigo is made — not refused (local stacks and test servers use http)."""
 
-    LINE = "olssigo: base_url uses http:// — your API key is sent unencrypted. Use https://."
+    LINE = "base_url uses http:// — your API key is sent unencrypted. Use https://."
 
     def test_K27_warned_once(self) -> None:
         for url in ("http://example.com", "http://api.example.com:8080/v1", "http://EXAMPLE.COM",

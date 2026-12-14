@@ -316,9 +316,10 @@ returns — a plain `dict` — to `reading.rebuild()`. Any browser that runs Jav
   classes, own text, box, computed style and a few attributes (link, image source, labels), fetches the page's
   address once more without cookies to see what the plain HTML holds, and returns. It leaves nothing behind in the
   page.
-- What goes to Olssigo: the nodes it read and a skeleton of the plain HTML — never the HTML itself, cookies or what
-  is typed in fields. Query parameters that look like secrets (tokens, keys, sessions) are dropped from addresses.
-  The page's HTML stays here: the SDK checks the rebuilt map on it.
+- What goes to Olssigo: the nodes it read (each element's tag, classes, own text, box and style — as a scan in the
+  extension sends), a skeleton of the plain HTML, and the page's address without its query — never the HTML itself,
+  cookies or what is typed in fields. Query parameters that look like secrets (tokens, keys, sessions) are dropped
+  from the addresses in the nodes. The page's HTML stays here: the SDK checks the rebuilt map on it.
 - Run it only when `reading.should_rebuild` is `True`: `rebuild()` makes the same check and returns `skipped`
   without using what you captured.
 - `reading.rebuild()` takes only what the script returned — passing a tab or a driver is a `TypeError`.
@@ -332,7 +333,7 @@ browser, so your address may still be blocked:
 
 ```python
 hints = page.hints                                 # no request
-if hints.browser:                                  # True: fetch with a browser · False: plain HTTP will do · None: unknown
+if hints.browser:                                  # True: a browser · False: plain HTTP will do · None: unknown
     print(hints.viewport, hints.locale, hints.wait_for)
 print(hints.delay, hints.robots)                   # seconds between requests (None: none known) · robots.txt then
 ```

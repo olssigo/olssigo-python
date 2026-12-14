@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- Log lines no longer start with `olssigo:` — the logger's name (`olssigo`) already says it, so a format with
+  `%(name)s` showed it twice (`olssigo: olssigo: map_adopted …`). A line is now `map_adopted <page>: …`.
+
 ## 0.5.0
 
 The SDK is four parts now, each with one job: the connection (`Olssigo`), your rules (`Rules`), the pages

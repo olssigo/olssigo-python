@@ -1,7 +1,7 @@
 """What to try next after a read — internal: a list of `Advice`, cheapest first, each with the evidence it rests on
 (`why`) and the values to try it with (`data`). Advice is a guess and the verdict stays as it is; the SDK tries nothing
-itself — your code fetches. It never suggests a way around a block. A reading shows it as `try_browser` ·
-`retry_after` · `should_rebuild`.
+itself — your code fetches. It never suggests a way around a block. A reading shows only whether a browser may
+help (`try_browser`).
 
 The rules are one shared table, checked case by case in the tests; `advise` is that table as one pure function.
 """
@@ -14,26 +14,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from olssigo.constants import AdviceKind
 
-__all__ = ["Advice", "advise", "challenge_marks", "TEXT"]
-
-#: One sentence per kind, for people (logs, messages).
-TEXT: Dict[str, str] = {
-    "wait": "The site asked to wait. Try again after retry_after seconds.",
-    "slow_down": "Leave more time between requests to this site — at least the map's delay.",
-    "retry_later": "The site is not answering properly. Try again later.",
-    "render": "Fetch the page with a browser, at the map's window size, and pass rendered=True.",
-    "sign_in": "The page needs sign-in now. Fetch it with a signed-in session.",
-    "change_network": "Fetch from another network — the proxy set for this page, if there is one.",
-    "challenge": "The site showed a human check. Slow down, use a session a person has already verified, or use the "
-                 "site's official API.",
-    "check_address": "The request ended on another page. Check the address, or whether it now needs sign-in.",
-    "remove": "The page is gone. Remove it from your list.",
-    "rescan": "The map no longer fits this page. Rescan it in the extension, or call rebuild().",
-    "stop": "robots.txt now asks not to fetch this page. Stop fetching it.",
-    "scan": "No loaded map covers this address. Load its group or page with maps(), or scan the page in the extension.",
-    "choose_map": "Several maps fit this address. Pass map= to choose one.",
-    "upgrade": "This map is newer than this SDK reads. Run pip install -U olssigo.",
-}
+__all__ = ["Advice", "advise", "challenge_marks"]
 
 _PLAIN = "read without a browser"
 _MARKS = "human-check marks on the page"
@@ -42,20 +23,15 @@ _MARK = re.compile("captcha|challenge", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class Advice:
-    """One thing to try: `kind` (`olssigo.AdviceKind`), `why` (the evidence, sentences for people), `data` (the
-    values to try it with — e.g. `retry_after`, `viewport`, `proxy`; None when unknown) and `text` (one sentence for
-    people)."""
+    """One thing to try: `kind`, `why` (the evidence) and `data` (the values to try it with — e.g. `retry_after`,
+    `viewport`, `proxy`; None when unknown)."""
     kind: AdviceKind
     why: Tuple[str, ...] = ()
     data: Mapping[str, Any] = field(default_factory=dict)
 
-    @property
-    def text(self) -> str:
-        return TEXT[self.kind.value]
-
     def to_dict(self) -> Dict[str, Any]:
         """The advice as plain JSON types."""
-        return {"kind": self.kind.value, "text": self.text, "why": list(self.why), "data": dict(self.data)}
+        return {"kind": self.kind.value, "why": list(self.why), "data": dict(self.data)}
 
 
 def challenge_marks(doc: Any) -> bool:

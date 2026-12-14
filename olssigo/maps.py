@@ -651,7 +651,7 @@ class _Maps:
         if not wanted:
             return changed
         if len(wanted) >= settings.MAPS_DOWNLOAD_LOG_MIN:
-            self._client._info(f"olssigo: downloading {len(wanted)} map files")
+            self._client._info(f"downloading {len(wanted)} map files")
         gone: Set[str] = set()
         queue = list(wanted)
         while queue:

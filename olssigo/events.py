@@ -38,12 +38,12 @@ Handler = Callable[[Event], Any]
 
 
 def emit(handler: Optional[Handler], event: Event) -> None:
-    """Pass `event` to `handler`, or log it as a warning when there is none (used by `olssigo.reader.read`)."""
+    """Pass `event` to `handler`, or write it to the `olssigo` logger when there is none (`olssigo.reader.read`)."""
     if handler is not None:
         handler(event)
         return
     where = " ".join(x for x in (event.map_id, event.unit) if x)
-    log.warning("olssigo %s%s: %s", event.kind, f" ({where})" if where else "", "; ".join(event.reasons))
+    log.warning("%s%s: %s", event.kind, f" ({where})" if where else "", "; ".join(event.reasons))
 
 
 def _plain(value: Any) -> Any:

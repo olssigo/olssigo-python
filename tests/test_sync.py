@@ -227,7 +227,7 @@ class Y10Logs(Case):
         elsewhere = "https://elsewhere.example/x"
         with self.assertLogs("olssigo", "WARNING") as logs:
             page = kit.read(html_v1(), elsewhere, map=A)
-        self.assertTrue(any(" other_page Notices" in m for m in logs.output))
+        self.assertTrue(any(r.getMessage().startswith("other_page Notices") for r in logs.records))
         self.assertIn("other_page", [e.kind for e in page.events])
         logger = logging.getLogger("olssigo")
         saved = logger.disabled

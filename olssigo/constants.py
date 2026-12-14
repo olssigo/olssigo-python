@@ -210,8 +210,7 @@ class SmallImages(_Text):
 
 
 class AdviceKind(_Text):
-    """Internal: what to try next after a read, cheapest first — `reading.try_browser` · `retry_after` ·
-    `should_rebuild` are what a reading says of it."""
+    """Internal: what to try next after a read, cheapest first — a reading says only `try_browser` of it."""
     WAIT = "wait"
     SLOW_DOWN = "slow_down"
     RETRY_LATER = "retry_later"

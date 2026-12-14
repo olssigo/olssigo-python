@@ -276,9 +276,11 @@ class L10Logs(Case):
                 with self.assertLogs("olssigo", level) as logs:          # the app's level chooses the lines
                     kit.read(html_v1(), ELSEWHERE, map=A)                # other_page (warning)
                     kit.read(html_v2(), A, spares=True)                  # spare_used (info)
-                kinds = {k for k in ("other_page", "spare_used") if any(f" {k} " in m for m in logs.output)}
+                lines = [r.getMessage() for r in logs.records]
+                kinds = {k for k in ("other_page", "spare_used") if any(m.startswith(f"{k} ") for m in lines)}
                 self.assertEqual(kinds, want)
-                self.assertTrue(any("Notices" in m for m in logs.output), "the line names the page (its alias)")
+                self.assertTrue(any("Notices" in m for m in lines), "the line names the page (its alias)")
+                self.assertFalse(any(m.startswith("olssigo") for m in lines), "the logger's name is not repeated")
                 self.assertLessEqual({"other_page", "spare_used"}, {e.kind for e in self.events},
                                      "the calls' events are all there")
 

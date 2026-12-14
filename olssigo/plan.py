@@ -181,7 +181,7 @@ def fetch_hints_of(raw: Mapping[str, Any], url: Optional[str], *, pagination: bo
 
 
 def _columns(unit: engine.Unit, list_headers: bool) -> Tuple[str, ...]:
-    """The keys of a row of `records()` for this unit, in order — from the same reading the rows come from
+    """The keys of a row of `reading.rows()` for this unit, in order — from the same reading the rows come from
     (`engine`): the box number, the header slots per box, the list name, the box key, then each set's fields."""
     out: List[str] = ["list_key"]
     if unit.kind == "list" and unit.list_selector:

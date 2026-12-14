@@ -50,7 +50,7 @@ ARGUMENTS = {
 METHODS = {
     "maps": _LOAD + "; pages.refresh() gets what changed",
     "read": "page.read(html) for a page of olssigo.group(...); a map file: Page.from_map(map).read(html)",
-    "rebuild": "reading.rebuild(browser), with Rules(rebuild=RebuildRules()) on the group",
+    "rebuild": "reading.rebuild(tab.evaluate(page.capture_script())), with Rules(rebuild=RebuildRules()) on the group",
     "adopt": "result.adopt()",
     "revert": "page.revert()",
     "capture_script": "page.capture_script()",

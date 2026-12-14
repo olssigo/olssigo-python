@@ -116,7 +116,7 @@ def _adopt_word(rules: Rules) -> Any:
 
 
 class Olssigo:
-    """The connection to Olssigo: your API key, where maps are cached, how the SDK logs. Load pages with `group()` or
+    """The connection to Olssigo: your API key and where maps are cached. Load pages with `group()` or
     `pages()` — each gives a `PageSet` read by the `Rules` you give it.
 
     Args:
@@ -145,7 +145,7 @@ class Olssigo:
         cache = _store(cache)
         self.base_url = url
         if parts.scheme == "http" and not settings.LOCAL_HOSTS.fullmatch(parts.hostname or ""):
-            self._warning("olssigo: base_url uses http:// — your API key is sent unencrypted. Use https://.")
+            self._warning("base_url uses http:// — your API key is sent unencrypted. Use https://.")
         account = hashlib.sha256(f"{url}\n{api_key}".encode("utf-8")).hexdigest()[:20]
         self._wire = _Wire(url, api_key, transport or urllib_transport,
                            timeout=None if timeout is None else float(timeout))
@@ -665,7 +665,7 @@ class Olssigo:
         if log.isEnabledFor(level):
             who = event.alias or event.page_id or (f"map {event.map_id}" if event.map_id else "-")
             where = f" [{event.unit}]" if event.unit else ""
-            log.log(level, "olssigo: %s %s%s: %s", event.kind, who, where, "; ".join(event.reasons) or "-")
+            log.log(level, "%s %s%s: %s", event.kind, who, where, "; ".join(event.reasons) or "-")
 
     def _warning(self, line: str) -> None:
         """Log a line about the SDK itself (not an event)."""

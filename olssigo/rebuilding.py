@@ -104,7 +104,7 @@ class _Rebuilds:
         job_id = the_map.job_id if isinstance(the_map, Map) else ((raw.get("meta") or {}).get("cause")
                                                                   or {}).get("job_id")
         if not isinstance(captured, Mapping) or not isinstance(captured.get("nodes"), list):
-            raise ValueError("captured must be what the capture script returned (capture_script(map))")
+            raise ValueError("captured must be what page.capture_script() returned in your browser")
 
         def refuse(reason: str, why: str) -> None:
             client._event("rebuild_skipped", map_id, (why,), data={"reason": reason})
@@ -157,7 +157,7 @@ class _Rebuilds:
         from olssigo import reader
         html = captured.get("html")
         if not isinstance(html, (str, bytes)):
-            raise ValueError("captured must be what the capture script returned (capture_script(map)) — it has no "
+            raise ValueError("captured must be what page.capture_script() returned in your browser — it has no "
                              "page (html)")
         try:
             result = reader.read(html, raw, captured.get("url") or key or "", rendered=True, rules=rules,
@@ -529,7 +529,7 @@ class _Rebuilds:
         try:
             self._wire.post(f"/v1/sdk/rescans/{urllib.parse.quote(ticket.id, safe='')}/decline")
         except (OlssigoError, _NotFound, _BadCursor, _Coded):
-            log.info("olssigo: the server did not take the decline of rescan %s", ticket.id)
+            log.info("the server did not take the decline of rescan %s", ticket.id)
 
     def adopt(self, outcome: Outcome) -> Outcome:
         """Make a `ready` candidate the page's current map → `adopted`, re-checking one that changed on the server."""

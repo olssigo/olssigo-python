@@ -48,7 +48,7 @@ HTTP_TIMEOUT_SECONDS = 30.0
 BODY_FETCH_INTERVAL_SECONDS = 0.5
 #: Map files asked for in one download request (the server's limit).
 BATCH_MAPS_MAX = 100
-#: Page IDs asked for in one `maps(page_ids=...)` request (the server's limit, set by the length of an address a
+#: Page IDs asked for in one `olssigo.pages([...])` request (the server's limit, set by the length of an address a
 #: gateway takes); a longer list goes in several requests.
 PAGE_IDS_MAX = 100
 #: Retries of one request after a 429 before raising `ServerUnavailable`.
@@ -108,7 +108,7 @@ REBUILD_POLL_SECONDS = 3.0
 #: rendered page size with a rebuild (same as the browser extension).
 SCROLLED_FAR_SCREENS = 2
 #: Captured screens kept in one client for rebuilds not finished yet (`ready` · `pending`); past it the oldest go —
-#: the next `rebuild()` of such a page captures the screen again.
+#: the next `rebuild()` of such a page checks the candidate on the capture given to it.
 REBUILD_SCREENS_MAX = 20
 #: Node limit of the capture script when the server does not report the model's own limit.
 CAPTURE_NODE_LIMIT = 90000
