@@ -4,27 +4,28 @@ The result converts to plain JSON (`to_dict()`, `to_json()`).
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple, Union, cast
 
 from olssigo import engine, page_key, response, settings
 from olssigo.clock import parse_utc, utc_text
 from olssigo.advice import challenge_marks
-from olssigo.errors import (MapStale, NeedsBrowser, PageBlocked, PageGone, PageMoved, PageUnavailable,
-                            UnknownMapVersion)
+from olssigo.errors import UnknownMapVersion
 from olssigo.observe import baseline_of, observed
 from olssigo.pagination import page_url
 from olssigo.events import Event, Handler, emit
-from olssigo.response import ORDER as RESPONSE_WORDS, classify
+from olssigo.response import classify
 from olssigo.place import UnitPlace, unit_place
 from olssigo.signals import roles_of, unit_signals
-from olssigo.verdict import BLOCKED_STATUS, judge, vendors_seen, worst
+from olssigo.constants import Area
+from olssigo.problems import Problem
+from olssigo.rules import Rules, switch_fields
+from olssigo.verdict import BLOCKED_STATUS, Core, core_for, judge, vendors_seen, worst
 
 FORMAT = "olssigo.read/1"
 #: The map format this SDK reads (its newest version is `settings.MAP_VERSION_MAX`).
 MAP_FORMAT = "olssigo-map"
-#: Verdicts about the response, not a unit: every unit gets the same one and a single page-wide event is sent.
-_PAGE_WORDS = RESPONSE_WORDS
 #: Failures that mean nothing of the unit is on the page.
 _NOTHING = {"list_not_found", "no_records", "record_not_found"}
 
@@ -249,10 +250,10 @@ def _pagination(unit: engine.Unit, table: Mapping[str, Any], url: str) -> Option
 
 def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[int] = None,
          headers: Optional[Mapping[str, str]] = None, final_url: Optional[str] = None, page_no: int = 1,
-         rendered: bool = False, check: bool = True,
+         rendered: bool = False,
          on_event: Optional[Handler] = None, thresholds: Optional[Mapping[str, float]] = None,
          pagination: bool = True, list_headers: bool = True,
-         elsewhere: Optional[Callable[[], Mapping[str, Any]]] = None) -> Result:
+         elsewhere: Optional[Callable[[], Mapping[str, Any]]] = None, rules: Optional[Rules] = None) -> Result:
     """Read `html` (fetched from `url`) with `the_map`.
 
     - `html`: text or bytes (decoded by BOM, then the Content-Type charset, `<meta charset>`, the map's charset, UTF-8).
@@ -260,9 +261,8 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
       headers add bot-protection evidence and `Retry-After`.
     - `final_url`: where redirects ended; landing on a page other than the map's is `moved`.
     - `page_no`: page of a paged list; from page 2 on, record counts are not compared with the scan.
-    - `rendered`: the HTML came from a browser, so `NeedsBrowser` is not raised, and the page's size is compared with
+    - `rendered`: the HTML came from a browser, so it is never `needs_browser`, and the page's size is compared with
       the map's rendered page — pass `True` for browser HTML, so a block screen of a script-drawn page is `blocked`.
-    - `check`: raise on a broken page (see `raise_for`); `False` gives only the verdict. Events come either way.
     - `on_event`: your event handler for this read (default: the `olssigo` logger).
     - `thresholds`: overrides of `olssigo.settings.REISSUE_THRESHOLDS`.
     - `pagination=False`: read without the map's pagers (no `pagination`, no "pager gone"); `list_headers=False`: leave
@@ -271,9 +271,14 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
     - `elsewhere`: for a map cut to some units — gives the `extract` of the units left out. Asked only when the units
       read find no record anywhere and that alone would make the page `needs_browser`: a record in one of them
       means the HTML came whole. Nothing else of them is read.
+    - `rules`: what counts (`core`) and which fields are on (`Rules`) — fields are switched on a copy of the map.
+
+    A unit a rebuild could not fix (`unrepaired_at`) keeps its own verdict, but the page's comes from the other units
+    — all of them marked: from them all.
     """
     raw = _raw_map(the_map)
     _check_version(raw)
+    raw = switch_fields(raw, rules)
     if not pagination and has_pagination(raw):
         raw = without_pagination(raw)
     handler = on_event or getattr(the_map, "on_event", None)
@@ -286,14 +291,14 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
     # word instead of a verdict from the rules.
     response_word, response_reasons = classify(status, url, final_url, map_page.get("key"), map_page.get("url"))
     units = _Units(page, meta, map_page, after, dict(settings.REISSUE_THRESHOLDS, **(thresholds or {})), page_no,
-                   (response_word, response_reasons), list_headers)
+                   (response_word, response_reasons), list_headers, rules.core_spec if rules else None)
     if not pagination:
         units.read_without.append("pagination")
     for unit in engine.units_of(raw["extract"]):
         units.read(unit)
     if not list_headers:
         units.read_without.append("list_headers")
-    verdict = response_word or worst(units.words)
+    verdict = response_word or units.page_word()
     needs_browser = not rendered and units.needs_browser(scripts)
     if needs_browser and elsewhere is not None and units.nothing_everywhere and False not in units.raw_flags \
             and _found_in(page, elsewhere()):
@@ -315,10 +320,8 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
     dict.__setitem__(result, "_flat", units.flat)
     dict.__setitem__(result, "_roles", units.roles)
     dict.__setitem__(result, "_places", units.places)
-    for event in units.events(page.url, map_page, same, new_vendors, verdict, needs_browser):
+    for event in units.events(page.url, map_page, same, new_vendors, verdict):
         emit(handler, event)
-    if check:
-        raise_for(result, status=status, headers=headers, final_url=final_url)
     return result
 
 
@@ -352,9 +355,10 @@ class _Units:
 
     def __init__(self, page: Any, meta: Mapping[str, Any], map_page: Mapping[str, Any], after: Mapping[str, Any],
                  limits: Mapping[str, float], page_no: int, response_word: Tuple[Optional[str], List[str]],
-                 headers: bool = True) -> None:
+                 headers: bool = True, core: Optional[Core] = None) -> None:
         self.page, self.map_page, self.after, self.limits, self.page_no = page, map_page, after, limits, page_no
         self.headers = headers
+        self.core = core
         self.response_word, self.response_reasons = response_word
         self.baselines = ((meta.get("baseline") or {}).get("units") or {})
         self.unit_access: Any = map_page.get("units") if isinstance(map_page.get("units"), Mapping) else {}
@@ -367,6 +371,7 @@ class _Units:
         self.viewport = (map_page.get("identity") or {}).get("viewport") \
             if isinstance(map_page.get("identity"), Mapping) else None
         self.words: List[str] = []
+        self.marked: List[bool] = []                # per unit: a rebuild could not fix it (`unrepaired_at`)
         self.warnings: List[Event] = []
         self.raw_flags: List[Any] = []
         self.nothing_everywhere = True
@@ -378,42 +383,40 @@ class _Units:
         run = engine.run_unit(self.page, unit)
         table = engine.table_result(self.page, run)
         single = unit.kind == "record"
-        word, unit_reasons, unit_kinds, unit_bases, unit_counts = self._judge(unit, run, table, single)
+        word, problems, outside, unit_core, unit_bases, unit_counts = self._judge(unit, run, table, single)
+        marked = unrepaired_at([s.id for s in unit.sets], self.baselines)
         self.words.append(word)
+        self.marked.append(marked is not None)
         if table.get("error_kind") not in _NOTHING:
             self.nothing_everywhere = False
-        if word == "degraded":
-            self.warnings.append(Event("degraded", self.map_id, tuple(unit_reasons), unit.key))
-        elif word in ("stale", "blocked"):
-            self.warnings.append(Event(word, self.map_id, tuple(unit_reasons), unit.key))
-        elif word in _PAGE_WORDS:
-            self.warnings.append(Event(word, self.map_id, tuple(unit_reasons)))
         rows = table.get("rows") or []
         self.flat[unit.key] = rows if self.headers else [{k: v for k, v in row.items() if not _header_column(k)}
                                                          for row in rows]
         signals = unit_signals([s.raw for s in unit.sets], unit_bases, unit_counts, table, rows, single)
         self.roles[unit.key] = roles_of(unit.sets)
         self.places[unit.key] = unit_place([s.id for s in unit.sets], self.baselines, self.viewport)
-        marked = unrepaired_at([s.id for s in unit.sets], self.baselines)
+        judged = {"problems": problems, "outside_core": outside, "core": unit_core}
         if single:
             values = {f["key"]: rows[0].get(f["key"]) for f in unit.sets[0].fields} if rows else None
             self.records.append({"key": unit.key, "name": _unit_name(run, self.headers), "verdict": word,
-                                 "reasons": unit_reasons, "reason_kinds": unit_kinds, "unrepaired_at": marked,
+                                 **judged, "unrepaired_at": marked,
                                  "row": {"fields": values, "actions": (table.get("row_actions") or [[]])[0]}
                                  if rows else None,
                                  "signals": signals})
             return
-        self._list(unit, run, table, rows, word, unit_reasons, unit_kinds, signals, marked)
+        self._list(unit, run, table, rows, word, judged, signals, marked)
 
-    def _judge(self, unit: Any, run: Any, table: Mapping[str, Any],
-               single: bool) -> Tuple[str, List[str], List[str], List[Dict[str, Any]], List[Optional[int]]]:
-        """Judge each set against its own baseline: (word, reasons, their kinds, baselines, counts). A response word
-        (`gone` · `unavailable` · `moved`) gives its reasons with no kinds — the verdict says it."""
+    def _judge(self, unit: Any, run: Any, table: Mapping[str, Any], single: bool) -> Tuple[
+            str, List[Problem], List[Problem], List[str], List[Dict[str, Any]], List[Optional[int]]]:
+        """Judge each set against its own baseline: (word, problems, problems outside the core, the core that applied —
+        its field keys then areas, baselines, counts). A response word (`gone` · `unavailable` · `moved`) gives its
+        problems with no kind — the verdict says it."""
         unit_words: List[str] = []
-        unit_reasons: List[str] = []
-        unit_kinds: List[str] = []
+        problems: List[Problem] = []
+        outside: List[Problem] = []
         unit_bases: List[Dict[str, Any]] = []
         unit_counts: List[Optional[int]] = []
+        core = core_for(self.core, [f["key"] for s in unit.sets for f in s.fields])
         for s in unit.sets:
             base = baseline_of(self.baselines.get(s.id) or {}, s.raw)
             obs = observed(self.page.doc, s.raw, None if single else unit.list, single, table,
@@ -422,24 +425,36 @@ class _Units:
             unit_counts.append(obs.get("match_count" if single else "record_count"))
             if self.response_word:
                 word = self.response_word
-                unit_reasons.extend(r for r in self.response_reasons if r not in unit_reasons)
+                found = [Problem(None, Area.RESPONSE, r) for r in self.response_reasons]
+                kept: List[Problem] = []
             else:
-                word, reasons, kinds = judge(base, obs, self.map_page, self.after, self.limits, single,
-                                             counts=self.page_no < 2)
-                for reason, kind in zip(reasons, kinds, strict=True):
-                    if reason not in unit_reasons:
-                        unit_reasons.append(reason)
-                        unit_kinds.append(kind.value)
+                got = judge(base, obs, self.map_page, self.after, self.limits, single,
+                            counts_records=self.page_no < 2, core=core)
+                word, found, kept = got.word, got.problems, got.outside
+            texts = {p.text for p in problems}
+            for p in found:
+                if p.text not in texts:
+                    texts.add(p.text)
+                    problems.append(dataclasses.replace(p, unit=unit.key))
+            for p in kept:
+                if p.text not in texts and p.text not in {o.text for o in outside}:
+                    outside.append(dataclasses.replace(p, unit=unit.key))
             unit_words.append(word)
             access: Any = self.unit_access.get(s.id) if isinstance(self.unit_access.get(s.id), Mapping) else {}
             self.raw_flags.append(access.get("in_raw_html"))
             self.empty_scopes.append(not single and (obs.get("list_count") or 0) > 0 and obs.get("record_count") == 0)
             if base.get("match_count" if single else "record_count") != 0:
                 self.baseline_had_records = True
-        return self.response_word or worst(unit_words), unit_reasons, unit_kinds, unit_bases, unit_counts
+        applied = [] if core is None else sorted(core.fields) + sorted(a.value for a in core.areas)
+        return self.response_word or worst(unit_words), problems, outside, applied, unit_bases, unit_counts
+
+    def page_word(self) -> str:
+        """The page's word: the worst of the units with no mark (`unrepaired_at`) — every unit marked: of them all."""
+        steady = [w for w, m in zip(self.words, self.marked, strict=True) if not m]
+        return worst(steady if steady else self.words)
 
     def _list(self, unit: Any, run: Any, table: Mapping[str, Any], rows: List[Dict[str, Any]], word: str,
-              unit_reasons: List[str], unit_kinds: List[str], signals: Any, marked: Optional[str]) -> None:
+              judged: Mapping[str, Any], signals: Any, marked: Optional[str]) -> None:
         if unit.visible_only and "visible_only" not in self.read_without:
             self.read_without.append("visible_only")
         fields = [f for s in unit.sets for f in s.fields]
@@ -459,7 +474,7 @@ class _Units:
                                                   "href": box.meta.get(f"_list_href{sfx}")}
             boxes.append({"id": box.identity, "headers": head, "rows": box_rows})
         self.lists.append({"key": unit.key, "name": _unit_name(run, self.headers), "verdict": word,
-                           "reasons": unit_reasons, "reason_kinds": unit_kinds, "unrepaired_at": marked,
+                           **judged, "unrepaired_at": marked,
                            "boxes": boxes, "pagination": _pagination(unit, table, self.page.url),
                            "links_not_addresses": not_addresses, "signals": signals})
 
@@ -474,8 +489,8 @@ class _Units:
         return bool(self.nothing_everywhere and self.baseline_had_records and self.empty_scopes
                     and all(self.empty_scopes) and scripts)
 
-    def events(self, url: str, map_page: Mapping[str, Any], same: Optional[bool], new_vendors: List[str], verdict: str,
-               needs_browser: bool) -> List[Event]:
+    def events(self, url: str, map_page: Mapping[str, Any], same: Optional[bool], new_vendors: List[str],
+               verdict: str) -> List[Event]:
         """The read's events, each (kind, unit) once."""
         warnings = list(self.warnings)
         if same is False:
@@ -484,45 +499,12 @@ class _Units:
             warnings.append(Event("read_without", self.map_id, tuple(self.read_without)))
         if new_vendors and verdict != "blocked":
             warnings.append(Event("vendor_seen", self.map_id, tuple(new_vendors)))
-        if needs_browser and verdict not in ("blocked",) + _PAGE_WORDS:
-            # Report `needs_browser` instead of `stale`: only a browser read can tell whether the map is broken.
-            warnings = [w for w in warnings if w.kind != "stale"]
-            warnings.append(Event("needs_browser", self.map_id, ("the plain HTML has no records for this map",)))
         out, sent = [], set()
         for w in warnings:
             if (w.kind, w.unit) not in sent:
                 sent.add((w.kind, w.unit))
                 out.append(w)
         return out
-
-
-def raise_for(result: Result, *, status: Optional[int] = None, headers: Optional[Mapping[str, str]] = None,
-              final_url: Optional[str] = None) -> None:
-    """Raise the exception for a broken read, checked in this order: `PageBlocked`, `PageGone`, `PageUnavailable`,
-    `PageMoved`, `NeedsBrowser`, `MapStale`. Nothing for `ok` or `degraded`."""
-    lists, records = list(result["lists"]), list(result["records"])
-    verdict = result["page"]["verdict"]
-    reasons = [r for item in lists + records for r in item["reasons"]]
-    http = next((r for r in reasons if r.startswith("http ")), None)
-    if verdict == "blocked":
-        reason = http or (reasons[0] if reasons else None)
-        raise PageBlocked(f"fetching the page was blocked: {reason or 'blocked'}", result, reason=reason,
-                          retry_after=_retry_after(headers) if status in (429, 503) else None)
-    if verdict == "gone":
-        raise PageGone(f"the page is gone ({http})", result, reason=http)
-    if verdict == "unavailable":
-        raise PageUnavailable(f"the site is not answering properly ({http})", result, reason=http,
-                              retry_after=_retry_after(headers))
-    if verdict == "moved":
-        raise PageMoved(f"the request ended on another page ({final_url})", result, final_url=final_url)
-    if result["page"]["needs_browser"]:
-        raise NeedsBrowser("the plain HTML has no records for this map — fetch it with a browser and pass "
-                           "rendered=True", result)
-    if verdict == "stale":
-        stale_units = {item["key"]: list(item["reasons"]) for item in lists + records if item["verdict"] == "stale"}
-        first = next(iter(stale_units.items()))
-        raise MapStale(f"the map no longer fits the page ({first[0]}: {', '.join(first[1]) or 'stale'})", result,
-                       units=stale_units)
 
 
 def _sdk_version() -> str:

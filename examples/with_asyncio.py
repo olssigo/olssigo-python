@@ -3,9 +3,9 @@
     pip install olssigo httpx
     python with_asyncio.py
 
-`read()` asks the server nothing and does not wait on anything, so it runs on the event loop as it is. Only `maps()`
-sends requests: it runs in a thread (`asyncio.to_thread`) so the loop keeps going. `fetch_plan()` gives each site's
-delay and says which pages need a browser — those are left to your browser code (see `with_playwright.py`).
+`page.read()` asks the server nothing and waits on nothing, so it runs on the event loop as it is. Only loading sends
+requests: it runs in a thread (`asyncio.to_thread`) so the loop keeps going. `page.hints` gives each site's delay and
+says which pages need a browser — those are left to your browser code (see `with_playwright.py`).
 """
 
 from __future__ import annotations
@@ -18,54 +18,53 @@ import urllib.parse
 
 import httpx
 
-from olssigo import FetchMode, Olssigo, RobotsState
+from olssigo import Olssigo, RobotsState
 
 API_KEY = "olg_..."
-GROUP = "grp_city"                       # a group id from the console, or "default" — maps() loads only that group
+GROUP = "grp_..."                        # your group ID (group menu · Copy group ID), or "default"
 AT_ONCE = 10                             # pages fetched at the same time
 
 
-def save(m, rows):
+def save(page, rows):
     for row in rows:
-        sys.stdout.write(json.dumps(dict(row, page=m.page_id), ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(dict(row, page=page.id), ensure_ascii=False) + "\n")
 
 
 def log(*what):
     sys.stderr.write(" ".join(str(w) for w in what) + "\n")
 
 
-async def fetch_and_read(client, olssigo, m, gate, next_turn):
+async def fetch_and_read(client, page, gate, next_turn):
     """One page: wait for the site's turn, fetch, read. None for a page that needs a browser or that robots.txt
     disallows."""
-    plan = olssigo.fetch_plan(m)                              # no request
-    if plan.robots == RobotsState.DISALLOWED or plan.mode == FetchMode.BROWSER:   # the site asks not to · a browser's
+    hints = page.hints                                        # no request
+    if hints.robots == RobotsState.DISALLOWED or hints.browser:   # the site asks not to · a browser's job
         return None
-    if plan.delay:                                            # each site's own gap between requests
-        site, now = urllib.parse.urlsplit(plan.url).netloc, time.monotonic()
+    if hints.delay:                                           # each site's own gap between requests
+        site, now = urllib.parse.urlsplit(page.url).netloc, time.monotonic()
         turn = max(now, next_turn.get(site, now))
-        next_turn[site] = turn + plan.delay
+        next_turn[site] = turn + hints.delay
         await asyncio.sleep(turn - now)
     async with gate:
-        response = await client.get(plan.url, timeout=30)
-    return olssigo.read(response.content, map=m, status=response.status_code, headers=dict(response.headers),
-                        final_url=str(response.url))          # no request: fine on the loop
+        response = await client.get(page.url, timeout=30)
+    return page.read(response)                                # no request: fine on the loop
 
 
 async def scrape(olssigo, group=GROUP):
     """One round over the group's pages, all at once."""
-    lines = await asyncio.to_thread(olssigo.maps, group=group)   # the only requests to Olssigo
+    pages = await asyncio.to_thread(olssigo.group, group)     # the only requests to Olssigo
     gate, next_turn = asyncio.Semaphore(AT_ONCE), {}
     async with httpx.AsyncClient(follow_redirects=True) as client:
-        pages = await asyncio.gather(*(fetch_and_read(client, olssigo, m, gate, next_turn) for m in lines))
-    for m, page in zip(lines, pages, strict=True):
-        if page is None:
-            disallowed = olssigo.fetch_plan(m).robots == RobotsState.DISALLOWED
-            log(m.alias or m.page_id, "robots.txt disallows it — skipped" if disallowed else "needs a browser")
+        readings = await asyncio.gather(*(fetch_and_read(client, page, gate, next_turn) for page in pages))
+    for page, reading in zip(pages, readings, strict=True):
+        if reading is None:
+            disallowed = page.hints.robots == RobotsState.DISALLOWED
+            log(page.name or page.id, "robots.txt disallows it — skipped" if disallowed else "needs a browser")
         else:
-            save(m, page.records())                           # the units that read (ok · degraded)
-            if not page.ok:
-                log(m.alias or m.page_id, page.verdict, page.reasons)
-    return pages
+            save(page, reading.rows())                        # the units that read (ok · degraded)
+            if not reading.usable:
+                log(page.name or page.id, reading.verdict, [p.text for p in reading.problems])
+    return readings
 
 
 if __name__ == "__main__":

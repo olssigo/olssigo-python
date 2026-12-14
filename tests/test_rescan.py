@@ -10,7 +10,8 @@ from unittest import mock
 
 from fake_server import FakeServer, KEY, handle_of, later, past, no_sleep
 from gathered import gathered
-from olssigo import AutoReplace, MemoryCache, Olssigo, PageOptions, RebuildReason, errors, settings
+from olssigo import Adopt, MemoryCache, RebuildReason, RebuildRules, errors, settings
+from legacy import AutoReplace, Kit as Olssigo
 from olssigo.rescan import rescan_spec
 from world import URL, captured, html_v1, html_v2, map_v1, map_v2, map_v3
 
@@ -71,7 +72,7 @@ class K33RebuildEvery(Case):
         kit = self.kit()
         self.builds(map_v2())
         first = kit.rebuild(captured(html_v2()), auto_replace=AutoReplace.ALWAYS)
-        self.assertEqual(first.status, "replaced", "over — nothing left to resume")
+        self.assertEqual(first.status, "adopted", "over — nothing left to resume")
         (line,) = kit.maps(group="default")
         last = line.last_rebuild.at
         self.assertEqual(last.tzinfo, timezone.utc)
@@ -82,9 +83,9 @@ class K33RebuildEvery(Case):
         self.assertEqual(again.retry_at, last + timedelta(days=1))
         self.assertEqual(again.retry_at.tzinfo, timezone.utc)
         self.assertTrue(again.to_dict()["retry_at"].endswith("Z"))
-        e = self.event("rescan_skipped")
+        e = self.event("rebuild_skipped")
         self.assertEqual(e.data, {"reason": "interval", "retry_at": again.to_dict()["retry_at"]})
-        self.assertEqual(e.reasons, ("this page was submitted for a rebuild within rebuild_every — next from "
+        self.assertEqual(e.reasons, ("this page was rebuilt within RebuildRules.every — next from "
                                      f"{again.to_dict()['retry_at']}, or pass force=True",))
 
     def test_K33_force_sends_and_off_still_resumes(self) -> None:
@@ -95,33 +96,8 @@ class K33RebuildEvery(Case):
         self.assertEqual((forced.status, forced.resumed), ("pending", False), "force submits past the open one")
         off = self.kit(rebuild_every=None)                   # same folder: the forced rebuild is open
         again = off.rebuild(captured(html_v2()))
-        self.assertEqual((again.status, again.resumed, again.ticket["id"]), ("pending", True, forced.ticket["id"]))
+        self.assertEqual((again.status, again.resumed, again.id), ("pending", True, forced.id))
         self.assertEqual(self.posts(), 2)
-
-    def test_K33_a_page_s_options_win(self) -> None:
-        self.server.rescan_dedupe = False
-        page_id = self.server.pages[handle_of(URL)]["page_id"]
-        hour = self.kit(rebuild_every=None, pages=[PageOptions(page_id, rebuild_every=timedelta(hours=1))])
-        self.builds(map_v2())
-        self.assertEqual(hour.rebuild(captured(html_v2()), auto_replace=AutoReplace.ALWAYS).status, "replaced")
-        self.assertEqual(hour.rebuild(captured(html_v1())).reason, RebuildReason.INTERVAL)
-        anytime = self.kit(pages=[PageOptions(page_id, rebuild_every=0)])
-        self.assertNotEqual(anytime.rebuild(captured(html_v1())).status, "skipped")
-        self.assertEqual(self.posts(), 2)
-
-    def test_K33_values(self) -> None:
-        self.assertEqual(Olssigo(KEY).rebuild_every, 24 * 60 * 60.0, "a day by default")
-        self.assertEqual(Olssigo(KEY, rebuild_every=90).rebuild_every, 90.0)
-        self.assertEqual(Olssigo(KEY, rebuild_every=timedelta(hours=2)).rebuild_every, 7200.0)
-        self.assertIsNone(Olssigo(KEY, rebuild_every=None).rebuild_every)
-        for bad, error in ((-1, ValueError), (timedelta(seconds=-1), ValueError), ("1d", TypeError),
-                           (True, TypeError)):
-            with self.subTest(bad=bad), self.assertRaises(error):
-                Olssigo(KEY, rebuild_every=bad)
-        with self.assertRaises(ValueError):
-            PageOptions("Board", rebuild_every=-5)
-        with self.assertRaises(TypeError):
-            self.kit().rebuild(captured(html_v2()), force="yes")
 
     def test_K33_another_machine_s_rebuild_holds_this_one(self) -> None:
         an_hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.250Z")
@@ -137,19 +113,9 @@ class K33RebuildEvery(Case):
     def test_K33_another_process_on_the_folder_knows_at_once(self) -> None:
         first, second = self.kit(), self.kit()               # one cache folder, both loaded before the rebuild
         self.builds(map_v2())
-        self.assertEqual(first.rebuild(captured(html_v2()), auto_replace=AutoReplace.ALWAYS).status, "replaced")
+        self.assertEqual(first.rebuild(captured(html_v2()), auto_replace=AutoReplace.ALWAYS).status, "adopted")
         self.assertEqual(second.rebuild(NoBrowser()).reason, RebuildReason.INTERVAL, "no sync needed")
         self.assertEqual(self.posts(), 1)
-
-    def test_K33_a_deduped_answer_counts_too(self) -> None:
-        mine = self.kit(cache=MemoryCache())                 # loaded before the other machine's rebuild
-        self.kit(rebuild_every=None, cache=MemoryCache()).rebuild(captured(html_v2()))   # elsewhere; still queued
-        given = mine.rebuild(captured(html_v2()))
-        self.assertTrue(given.ticket["deduped"], "the server gave the open one")
-        posts = self.posts()
-        again = mine.rebuild(NoBrowser())                     # still running: taken up, nothing captured or sent
-        self.assertEqual((again.status, again.resumed, again.ticket["id"]), ("pending", True, given.ticket["id"]))
-        self.assertEqual(self.posts(), posts)
 
     def test_K33_the_edges(self) -> None:
         t = datetime(2026, 12, 10, 3, 0, 0, tzinfo=timezone.utc)
@@ -170,7 +136,7 @@ class K33RebuildEvery(Case):
         self.server.fail(503, path="/v1/sdk/rescans", exact=True)
         self.assertEqual(kit.rebuild(captured(html_v2())).reason, RebuildReason.SERVER)
         self.server.rescans_on = False
-        self.assertEqual(kit.rebuild(captured(html_v2())).reason, RebuildReason.RESCANS_OFF)
+        self.assertEqual(kit.rebuild(captured(html_v2())).reason, RebuildReason.SERVER_OFF)
         (line,) = kit.maps(group="default")
         self.assertIsNone(line.last_rebuild)
         self.server.rescans_on, self.server.credits = True, None
@@ -210,22 +176,22 @@ class K34Resume(Case):
         """Submit with the default `wait` (0): `pending`, its ticket thrown away."""
         first = self.kit(**kw).rebuild(captured(html_v2()))
         self.assertEqual(first.status, "pending")
-        return first.ticket["id"]
+        return first.id
 
     def test_K34_the_default_loop_costs_one_submit(self) -> None:
         """Run 1 submits and gets `pending`; run 2 (a new client, same cache folder) takes it up and adopts it."""
         rid = self.open_one()
         self.server.finish_rescan(rid, map_v2())
-        for auto, status in ((AutoReplace.NEVER, "ready"), (AutoReplace.SAME_KEYS, "replaced")):
+        for auto, status in ((AutoReplace.NEVER, "ready"), (AutoReplace.SAME_KEYS, "adopted")):
             with self.subTest(auto_replace=auto):
                 before = len(self.server.seen())
-                result = self.kit(loaded=False, auto_replace=auto).rebuild(captured(html_v2()))
-                self.assertEqual((result.status, result.resumed, result.ticket["id"]), (status, True, rid))
+                result = self.kit(auto_replace=auto).rebuild(captured(html_v2()))
+                self.assertEqual((result.status, result.resumed, result.id), (status, True, rid))
                 calls = [(r.method, r.path) for r in self.server.seen()[before:]]
                 self.assertEqual(calls.count(("GET", f"/v1/sdk/rescans/{rid}")), 1, calls)
                 self.assertNotIn(("POST", "/v1/sdk/rescans"), calls)
         self.assertEqual((self.submits(), self.server.credits_spent), (1, 1), "one submit, one charge")
-        e = self.event("rescan_resumed")
+        e = self.event("rebuild_resumed")
         self.assertEqual(e.data["status"], "done")
         self.assertEqual(e.data["ticket"]["id"], rid)
 
@@ -237,18 +203,18 @@ class K34Resume(Case):
         self.assertEqual(line.last_rebuild.id, rid)
         self.assertEqual(line.to_dict()["last_rebuild"]["id"], rid)
         result = other.rebuild(captured(html_v2()))
-        self.assertEqual((result.status, result.resumed), ("replaced", True))
+        self.assertEqual((result.status, result.resumed), ("adopted", True))
         self.assertEqual(self.submits(), 1)
 
     def test_K34_still_running_is_pending_and_wait_goes_to_the_end(self) -> None:
         rid = self.open_one()
         browser = Counting(html_v2())
         again = self.kit().rebuild(browser)
-        self.assertEqual((again.status, again.resumed, again.ticket["id"]), ("pending", True, rid))
+        self.assertEqual((again.status, again.resumed, again.id), ("pending", True, rid))
         self.assertEqual(browser.captures, 0, "nothing captured while it runs")
         self.builds(map_v2())                               # finishes while this call waits
         done = self.kit(auto_replace=AutoReplace.ALWAYS).rebuild(browser, wait=30)
-        self.assertEqual((done.status, done.resumed), ("replaced", True))
+        self.assertEqual((done.status, done.resumed), ("adopted", True))
         self.assertEqual(browser.captures, 1, "captured once, for the check")
         self.assertEqual(self.submits(), 1)
 
@@ -314,7 +280,7 @@ class K34Resume(Case):
         self.server.finish_rescan(rid, map_v2())
         kit = self.kit(auto_replace=AutoReplace.ALWAYS)
         done = kit.rebuild(captured(html_v2()))
-        self.assertEqual(done.status, "replaced")
+        self.assertEqual(done.status, "adopted")
         kit.revert(URL)
         before = self.states(rid)
         self.assertEqual(kit.rebuild(NoBrowser()).reason, RebuildReason.INTERVAL)
@@ -330,12 +296,12 @@ class K34Resume(Case):
         self.assertEqual((forced.status, forced.resumed), ("pending", False))
         self.assertEqual(self.states(rid), 1, "asked once (failed); force does not ask again")
         taken = kit.rebuild(NoBrowser())
-        self.assertEqual((taken.status, taken.resumed, taken.ticket["id"]), ("pending", True, forced.ticket["id"]))
+        self.assertEqual((taken.status, taken.resumed, taken.id), ("pending", True, forced.id))
 
     def test_K34_chosen_units_take_up_the_open_one_first(self) -> None:
         rid = self.open_one()
         result = self.kit().rebuild(NoBrowser(), units=["job_7f3a.list_0"])
-        self.assertEqual((result.status, result.resumed, result.ticket["id"]), ("pending", True, rid))
+        self.assertEqual((result.status, result.resumed, result.id), ("pending", True, rid))
         self.assertEqual(self.submits(), 1)
 
     def test_K34_a_block_screen_leaves_it_open(self) -> None:
@@ -345,7 +311,7 @@ class K34Resume(Case):
         blocked = kit.rebuild(captured(html_v2(), status=403))
         self.assertEqual((blocked.status, blocked.reason, blocked.resumed), ("skipped", RebuildReason.STATUS, True))
         self.assertEqual(self.server.declined(), [])
-        self.assertEqual(kit.rebuild(captured(html_v2())).status, "replaced", "still open")
+        self.assertEqual(kit.rebuild(captured(html_v2())).status, "adopted", "still open")
 
     def test_K34_the_closed_mark_holds_across_processes_and_syncs(self) -> None:
         rid = self.open_one()
@@ -373,7 +339,7 @@ class K11Script(Case):
         self.server.clear()
         script = kit.capture_script(URL)
         self.assertEqual(self.server.seen(""), [], "capture_script asked the server")
-        self.assertIn("__OLSSIGO_MAX_NODES__", script, "the script sets the node limit before collecting")
+        self.assertIn("__g = { MAX_NODES: __o.max_nodes", script, "the script sets the node limit before collecting")
         self.assertTrue(f'"max_nodes": {settings.CAPTURE_NODE_LIMIT}' in script, "no model list yet — the SDK's own")
         kit._rebuilds.rescan_spec(kit._maps.locate(URL)[0])        # what rebuild() on a live page asks first
         self.assertTrue('"max_nodes": 4321' in kit.capture_script(URL), "the model's node limit, from the server")
@@ -406,7 +372,7 @@ class MF04TooManyNodes(Case):
         result = kit.rebuild(captured(html_v2()))
         self.assertEqual((result.status, result.reason), ("skipped", RebuildReason.TOO_MANY_NODES))
         self.assertEqual(self.server.rescan_bodies, [], "nothing was sent")
-        self.assertEqual(self.event("rescan_skipped").data["reason"], "too_many_nodes")
+        self.assertEqual(self.event("rebuild_skipped").data["reason"], "too_many_nodes")
 
     def test_MF04_a_capture_cut_at_the_limit_is_not_sent(self) -> None:
         """The capture script stops at the limit and says `truncated` — a cut page is never sent."""
@@ -421,7 +387,7 @@ class MF04TooManyNodes(Case):
         result = kit.rebuild(captured(html_v2()))
         self.assertEqual((result.status, result.reason), ("skipped", RebuildReason.TOO_MANY_NODES))
         self.assertEqual(len(self.server.rescan_bodies), 1)
-        self.assertEqual(self.event("rescan_skipped").data["reason"], "too_many_nodes")
+        self.assertEqual(self.event("rebuild_skipped").data["reason"], "too_many_nodes")
         self.server.models = [dict(self.server.models[0], node_limit=5000)]
         self.assertEqual(kit.rebuild(captured(html_v2())).status, "pending", "sent — not held back by the interval")
 
@@ -431,18 +397,18 @@ class K12Conditions(Case):
     def test_K12_not_200_is_refused(self) -> None:
         result = self.kit().rebuild(captured(html_v2(), status=404))
         self.assertEqual((result.status, result.reason), ("skipped", "status"))
-        self.assertEqual(self.event("rescan_skipped").data["reason"], "status")
+        self.assertEqual(self.event("rebuild_skipped").data["reason"], "status")
         self.assertEqual(self.server.rescan_bodies, [])
 
     def test_K12_unknown_status_passes(self) -> None:
         result = self.kit().rebuild(captured(html_v2(), status=None))
         self.assertEqual(result.status, "pending")
-        self.assertTrue(result.ticket["id"])
+        self.assertTrue(result.id)
 
     def test_K12_another_page_is_refused(self) -> None:
         result = self.kit().rebuild(captured(html_v2(), url="https://board.example/"), map=self.human["meta"]["id"])
         self.assertEqual((result.status, result.reason), ("skipped", "other_page"))
-        self.assertEqual(self.event("rescan_skipped").data["reason"], "other_page")
+        self.assertEqual(self.event("rebuild_skipped").data["reason"], "other_page")
 
     def test_K12_page_two_of_the_same_page_passes(self) -> None:
         self.kit().rebuild(captured(html_v2(), url=URL + "?p=1"))
@@ -451,27 +417,27 @@ class K12Conditions(Case):
     def test_K12_again_within_the_interval_is_refused(self) -> None:
         kit = self.kit()
         self.builds(map_v2())
-        self.assertEqual(kit.rebuild(captured(html_v2()), auto_replace=AutoReplace.ALWAYS).status, "replaced")
+        self.assertEqual(kit.rebuild(captured(html_v2()), auto_replace=AutoReplace.ALWAYS).status, "adopted")
         result = kit.rebuild(captured(html_v1()))                # broken again — the rebuild is over (closed)
         self.assertEqual((result.status, result.reason), ("skipped", "interval"))
-        self.assertEqual(self.event("rescan_skipped").data["reason"], "interval")
+        self.assertEqual(self.event("rebuild_skipped").data["reason"], "interval")
         self.assertEqual(len(self.server.rescan_bodies), 1)
 
     def test_K12_the_interval_can_be_off(self) -> None:
         kit = self.kit(rebuild_every=None)
         self.builds(map_v2())
-        self.assertEqual(kit.rebuild(captured(html_v2()), auto_replace=AutoReplace.ALWAYS).status, "replaced")
+        self.assertEqual(kit.rebuild(captured(html_v2()), auto_replace=AutoReplace.ALWAYS).status, "adopted")
         self.server.rescan_dedupe = False
         kit.rebuild(captured(html_v1()))
         self.assertEqual(len(self.server.rescan_bodies), 2)
 
     def test_K12_another_viewport_is_sent_with_an_event(self) -> None:
         result = self.kit().rebuild(captured(html_v2(), viewport={"width": 390, "height": 844}))
-        self.assertTrue(result.ticket["id"])
+        self.assertTrue(result.id)
         e = self.event("viewport_mismatch")
         self.assertEqual(e.data["map"], {"width": 1440, "height": 900})
         self.assertEqual(e.data["captured"], {"width": 390, "height": 844})
-        self.assertIn("rescan_submitted", self.kinds())
+        self.assertIn("rebuild_submitted", self.kinds())
 
 
 class K13NoHtmlLeaves(Case):
@@ -488,38 +454,6 @@ class K13NoHtmlLeaves(Case):
         self.assertEqual(body["units"], ["job_7f3a.list_0"], "the unit keys only — no verdict, reason, value or count")
 
 
-class K14AutoReplace(Case):
-
-    def test_K14_a_candidate_that_passes_is_adopted(self) -> None:
-        self.builds(map_v2())
-        kit = self.kit(auto_replace=True)
-        result = kit.rebuild(captured(html_v2()))
-        self.assertEqual(self.event("rescan_submitted").data["ticket"], result.ticket)
-        self.assertEqual(result.status, "replaced")
-        self.assertEqual(len(self.server.adopted()), 1)
-        e = self.event("map_replaced")
-        self.assertEqual(e.data["previous_map_id"], self.human["meta"]["id"])
-        changes = e.data["key_changes"]
-        self.assertEqual(changes["lists"], {"kept": ["job_7f3a.list_0"], "added": [], "removed": []})
-        self.assertEqual(changes["fields"]["job_7f3a.list_0"], {"kept": ["text", "text_2"], "added": [], "removed": []})
-        self.assertEqual(result.key_changes, changes)
-        self.assertEqual(result.map_id, self.current(kit), "the adopted map is the page's current map now")
-        self.assertEqual(kit._maps.locate(URL)[0].cause, "sdk_rescan")
-
-    def test_K14_waiting_polls_until_done(self) -> None:
-        kit = self.kit(auto_replace=True)
-        result = kit.rebuild(captured(html_v2()))
-        self.assertEqual(result.status, "pending")
-        calls = {"n": 0}
-
-        def later(seconds):
-            calls["n"] += 1
-            if calls["n"] == 2:
-                self.server.finish_rescan(result.ticket["id"], map_v2())
-        self.sleep.side_effect = later
-        self.assertEqual(kit.rebuild_result(result.ticket, wait=60).status, "replaced")
-
-
 class K15Check(Case):
 
     def test_K15_a_candidate_that_does_not_read_the_screen_is_rejected(self) -> None:
@@ -527,7 +461,7 @@ class K15Check(Case):
         kit = self.kit(auto_replace=True)
         result = kit.rebuild(captured(html_v2()))
         self.assertEqual((result.status, result.reason), ("rejected", "check"))
-        self.assertEqual(self.event("rescan_rejected").data["reason"], "check")
+        self.assertEqual(self.event("rebuild_rejected").data["reason"], "check")
         self.assertEqual(self.server.adopted(), [])
         self.assertEqual(self.current(kit), self.human["meta"]["id"])
 
@@ -541,7 +475,7 @@ class K15Check(Case):
         self.builds(map_v1())
         result = self.kit(auto_replace=False).rebuild(captured(html_v2()))
         self.assertEqual(result.status, "rejected")
-        self.assertNotIn("rescan_ready", self.kinds())
+        self.assertNotIn("rebuild_ready", self.kinds())
 
 
 class K16SameKeys(Case):
@@ -549,15 +483,15 @@ class K16SameKeys(Case):
     def test_K16_changed_keys_are_rejected(self) -> None:
         self.builds(map_v3())
         result = self.kit(auto_replace="same_keys").rebuild(captured(html_v2()))
-        self.assertEqual((result.status, result.reason), ("rejected", "keys_changed"))
-        e = self.event("rescan_rejected")
-        self.assertEqual(e.data["reason"], "keys_changed")
+        self.assertEqual((result.status, result.reason), ("rejected", "core_lost"))
+        e = self.event("rebuild_rejected")
+        self.assertEqual(e.data["reason"], "core_lost")
         self.assertEqual(e.data["key_changes"]["lists"]["removed"], ["job_7f3a.list_0"])
         self.assertEqual(self.server.adopted(), [])
 
     def test_K16_kept_keys_are_adopted(self) -> None:
         self.builds(map_v2())
-        self.assertEqual(self.kit(auto_replace="same_keys").rebuild(captured(html_v2())).status, "replaced")
+        self.assertEqual(self.kit(auto_replace="same_keys").rebuild(captured(html_v2())).status, "adopted")
 
 
 class K17Ready(Case):
@@ -565,17 +499,16 @@ class K17Ready(Case):
     def test_K17_off_means_ready_then_adopt_by_hand(self) -> None:
         self.builds(map_v2())
         kit = self.kit()
-        self.assertEqual(settings.AUTO_REPLACE, AutoReplace.NEVER)
+        self.assertEqual(RebuildRules().adopt, Adopt.NEVER)
         result = kit.rebuild(captured(html_v2()))
         self.assertEqual(result.status, "ready")
-        self.assertTrue(result.checked)
-        self.assertIn("rescan_ready", self.kinds())
+        self.assertIn("rebuild_ready", self.kinds())
         self.assertEqual(self.server.adopted(), [])
         self.assertEqual(self.current(kit), self.human["meta"]["id"], "the current map is untouched")
         done = kit.adopt(result)
-        self.assertEqual(done.status, "replaced")
+        self.assertEqual(done.status, "adopted")
         self.assertEqual(len(self.server.adopted()), 1)
-        self.assertIn("map_replaced", self.kinds())
+        self.assertIn("map_adopted", self.kinds())
         self.assertEqual(self.current(kit), done.map_id)
 
     def test_K17_only_a_ready_rebuild_is_adopted(self) -> None:
@@ -585,40 +518,13 @@ class K17Ready(Case):
             kit.adopt(kit.rebuild(captured(html_v2())))
 
 
-class K18Ticket(Case):
-
-    def test_K18_a_ticket_outlives_the_process(self) -> None:
-        result = self.kit(auto_replace=True).rebuild(captured(html_v2()))
-        self.assertEqual(result.status, "pending")
-        saved = json.dumps(result.ticket)
-        self.assertNotIn("Notice", saved, "the ticket carries no page text")
-        self.server.finish_rescan(result.ticket["id"], map_v2())
-        second = self.kit(auto_replace=True)                   # another process — its own memory cache
-        self.assertEqual(second.rebuild_result(json.loads(saved), captured=html_v2()).status, "replaced")
-
-    def test_K18_without_the_html_a_new_process_does_not_adopt(self) -> None:
-        result = self.kit(auto_replace=True).rebuild(captured(html_v2()))
-        self.server.finish_rescan(result.ticket["id"], map_v2())
-        later = self.kit(auto_replace=True).rebuild_result(result.ticket)
-        self.assertEqual((later.status, later.checked), ("ready", False),
-                         "nothing to check the candidate on — the user decides")
-        self.assertEqual(self.server.adopted(), [])
-
-
 class K19ServerSays(Case):
 
     def test_K19_no_credits(self) -> None:
         self.server.credits = 0
         result = self.kit().rebuild(captured(html_v2()))
         self.assertEqual((result.status, result.reason), ("skipped", "no_credits"))
-        self.assertEqual(self.event("rescan_skipped").data["reason"], "no_credits")
-
-    def test_K19_a_failed_rescan(self) -> None:
-        kit = self.kit(auto_replace=True)
-        result = kit.rebuild(captured(html_v2()))
-        self.server.finish_rescan(result.ticket["id"], failed=True)
-        self.assertEqual(kit.rebuild_result(result.ticket).status, "failed")
-        self.assertIn("rescan_failed", self.kinds())
+        self.assertEqual(self.event("rebuild_skipped").data["reason"], "no_credits")
 
     def test_K19_server_down_on_submit(self) -> None:
         kit = self.kit()
@@ -626,12 +532,12 @@ class K19ServerSays(Case):
         self.server.stop()
         result = kit.rebuild(captured(html_v2()))
         self.assertEqual((result.status, result.reason), ("skipped", "server"))
-        self.assertEqual(self.event("rescan_skipped").data["reason"], "server")
+        self.assertEqual(self.event("rebuild_skipped").data["reason"], "server")
 
     def test_K19_the_server_dedupes(self) -> None:
         first = self.kit(rebuild_every=None).rebuild(captured(html_v2()))
         second = self.kit(rebuild_every=None).rebuild(captured(html_v2()))
-        self.assertEqual(first.ticket["id"], second.ticket["id"])
+        self.assertEqual(first.id, second.id)
         self.assertEqual(self.server.credits_spent, 1)
 
 
@@ -641,12 +547,13 @@ class K20Revert(Case):
         self.builds(map_v2())
         kit = self.kit(auto_replace=True)
         result = kit.rebuild(captured(html_v2()))
-        back = kit.revert(URL)
+        with self.assertLogs("olssigo", "INFO") as logs:
+            back = kit.revert(URL)
         self.assertEqual(back.map_id, self.human["meta"]["id"])
         self.assertEqual(back.url, URL)
         self.assertEqual(self.current(kit), self.human["meta"]["id"])
-        e = self.event("map_reverted")
-        self.assertEqual(e.data["reverted_map_id"], result.map_id)
+        self.assertTrue(any("map_reverted" in line for line in logs.output), "revert's event goes to the log")
+        self.assertNotEqual(result.map_id, back.map_id)
 
     def test_K20_a_human_map_is_refused(self) -> None:
         kit = self.kit()
@@ -655,10 +562,10 @@ class K20Revert(Case):
         self.assertEqual(caught.exception.reason, "not_sdk_map")
         self.assertEqual(self.current(kit), self.human["meta"]["id"])
 
-    def test_K20_an_address_without_a_map(self) -> None:
+    def test_K20_no_such_page(self) -> None:
         with self.assertRaises(errors.RevertRefused) as caught:
             self.kit().revert("https://elsewhere.example/")
-        self.assertEqual(caught.exception.reason, "no_map")
+        self.assertEqual(caught.exception.reason, "not_found", "no such page")
 
 
 class K32SwitchOff(Case):
@@ -667,8 +574,8 @@ class K32SwitchOff(Case):
     def test_K32_a_rebuild_is_refused_with_its_reason(self) -> None:
         self.server.rescans_on = False
         result = self.kit(auto_replace=True).rebuild(captured(html_v2()))
-        self.assertEqual((result.status, result.reason), ("skipped", "rescans_off"))
-        self.assertEqual(self.event("rescan_skipped").data["reason"], "rescans_off")
+        self.assertEqual((result.status, result.reason), ("skipped", "server_off"))
+        self.assertEqual(self.event("rebuild_skipped").data["reason"], "server_off")
         self.assertEqual(self.server.credits_spent, 0)
         self.assertEqual(self.server.rescans, {})
 
@@ -677,7 +584,7 @@ class K32SwitchOff(Case):
         self.server.rescans_on = False
         self.builds(map_v2())
         kit = self.kit()
-        self.assertEqual(kit.rebuild(captured(html_v2())).reason, "rescans_off")
+        self.assertEqual(kit.rebuild(captured(html_v2())).reason, "server_off")
         self.server.rescans_on = True
         self.assertEqual(kit.rebuild(captured(html_v2())).status, "ready")
 
@@ -688,11 +595,11 @@ class K32SwitchOff(Case):
         self.assertEqual(result.status, "ready")
         self.server.rescans_on = False                       # turned off in the console meanwhile
         refused = kit.adopt(result)
-        self.assertEqual((refused.status, refused.reason), ("skipped", "rescans_off"))
+        self.assertEqual((refused.status, refused.reason), ("skipped", "server_off"))
         self.assertEqual(self.current(kit), self.human["meta"]["id"], "the current map is untouched")
         with self.assertRaises(errors.RevertRefused) as reverted:
             kit.revert(URL)
-        self.assertEqual(reverted.exception.reason, "rescans_off")
+        self.assertEqual(reverted.exception.reason, "server_off")
 
 
 def edited(m: dict, name: str = "Edited by hand") -> dict:
@@ -708,7 +615,7 @@ class K31CheckedCandidate(Case):
 
     def test_K31_the_adopt_carries_the_checked_hash(self) -> None:
         self.builds(map_v2())
-        self.assertEqual(self.kit(auto_replace=True).rebuild(captured(html_v2())).status, "replaced")
+        self.assertEqual(self.kit(auto_replace=True).rebuild(captured(html_v2())).status, "adopted")
         (body,) = self.server.adopt_payloads()
         self.assertEqual(body.get("candidate_hash"), self.server.served_hashes[-1])
 
@@ -717,16 +624,16 @@ class K31CheckedCandidate(Case):
         self.server.candidate_changes = [edited(map_v2())]
         kit = self.kit(auto_replace=True)
         result = kit.rebuild(captured(html_v2()))
-        self.assertEqual(result.status, "replaced")
+        self.assertEqual(result.status, "adopted")
         first, second = self.server.adopt_payloads()
         self.assertNotEqual(first["candidate_hash"], second["candidate_hash"])
         self.assertEqual(second["candidate_hash"], self.server.served_hashes[-1],
                          "the hash of the candidate fetched again")
-        self.assertEqual(self.server.adoptions(), [result.ticket["id"]])
+        self.assertEqual(self.server.adoptions(), [result.id])
         self.assertEqual(kit.read(html_v2(), URL).lists[0]["name"], "Edited by hand",
                          "the adopted map is the new candidate, not the one checked first")
         self.assertEqual(self.current(kit), result.map_id)
-        self.assertNotIn("rescan_rejected", self.kinds())
+        self.assertNotIn("rebuild_rejected", self.kinds())
 
     def test_K31_changed_into_one_that_fails_the_check_is_not_adopted(self) -> None:
         self.builds(map_v2())
@@ -734,7 +641,7 @@ class K31CheckedCandidate(Case):
         kit = self.kit(auto_replace=True)
         result = kit.rebuild(captured(html_v2()))
         self.assertEqual(result.status, "rejected")
-        self.assertEqual(self.event("rescan_rejected").data["reason"], "check", "checked again — not adopted unchecked")
+        self.assertEqual(self.event("rebuild_rejected").data["reason"], "check", "checked again — not adopted")
         self.assertEqual(self.server.adoptions(), [])
         self.assertEqual(self.current(kit), self.human["meta"]["id"])
 
@@ -744,10 +651,10 @@ class K31CheckedCandidate(Case):
         kit = self.kit(auto_replace=True)
         result = kit.rebuild(captured(html_v2()))
         self.assertEqual((result.status, result.reason), ("rejected", "candidate_changed"))
-        self.assertEqual(self.event("rescan_rejected").data["reason"], "candidate_changed")
+        self.assertEqual(self.event("rebuild_rejected").data["reason"], "candidate_changed")
         self.assertEqual(len(self.server.adopt_payloads()), 2, "one more try, not more")
         self.assertEqual(self.server.adoptions(), [])
-        self.assertNotIn("map_replaced", self.kinds())
+        self.assertNotIn("map_adopted", self.kinds())
         self.assertEqual(self.current(kit), self.human["meta"]["id"])
 
 
@@ -758,14 +665,14 @@ class B4Decline(Case):
         self.builds(map_v1())
         result = self.kit(auto_replace=True).rebuild(captured(html_v2()))
         self.assertEqual(result.status, "rejected")
-        self.assertEqual(self.server.declined(), [f"/v1/sdk/rescans/{result.ticket['id']}/decline"])
+        self.assertEqual(self.server.declined(), [f"/v1/sdk/rescans/{result.id}/decline"])
         self.assertEqual(self.server.adoptions(), [])
 
     def test_B4_declined_also_when_auto_replace_is_off(self) -> None:
         self.builds(map_v1())
         result = self.kit(auto_replace=False).rebuild(captured(html_v2()))
         self.assertEqual(result.status, "rejected")
-        self.assertEqual(self.server.declined(), [f"/v1/sdk/rescans/{result.ticket['id']}/decline"])
+        self.assertEqual(self.server.declined(), [f"/v1/sdk/rescans/{result.id}/decline"])
 
     def test_B4_a_ready_candidate_is_not_declined(self) -> None:
         self.builds(map_v2())
@@ -776,13 +683,6 @@ class B4Decline(Case):
         kit.adopt(result)
         self.assertEqual(self.server.declined(), [])
 
-    def test_B4_a_failed_rescan_is_not_declined(self) -> None:
-        kit = self.kit(auto_replace=True)
-        result = kit.rebuild(captured(html_v2()))
-        self.server.finish_rescan(result.ticket["id"], failed=True)
-        self.assertEqual(kit.rebuild_result(result.ticket).status, "failed")
-        self.assertEqual(self.server.declined(), [], "the server knows a failure itself")
-
 
 class B4SamePage(Case):
 
@@ -791,7 +691,7 @@ class B4SamePage(Case):
         kit = self.kit()
         result = kit.rebuild(captured(html_v2()))
         self.assertEqual((result.status, result.reason), ("skipped", "same_page"))
-        self.assertEqual(self.event("rescan_skipped").data["reason"], "same_page")
+        self.assertEqual(self.event("rebuild_skipped").data["reason"], "same_page")
         self.assertEqual(self.server.credits_spent, 0)
         self.assertEqual(len(self.server.rescan_bodies), 1, "asked once — not retried like a rate limit")
         self.server.same_page = False

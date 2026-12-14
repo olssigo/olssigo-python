@@ -1,14 +1,13 @@
-"""The surface after its trim: one way to name a page (`map`), `Thresholds`, `cache=`, `map()` · `spare_maps()`, and
-`fetch_plan()` · `schema()` in place of `hints()`.
+"""What a page tells before a read — `page.hints` (`FetchHints`) and `page.scan` (`ScanFacts`) — with `Thresholds`,
+`cache=`, `page.map` and no request.
 
     SF-01  the same page by line · Page ID · alias · map id · address gives the same map to every call
-    SF-02  read(html, map=line) reads at the line's address (or PageOptions.url) · read(html) is a TypeError
-    SF-03  a map file (dict) to revert · rebuild is a ValueError
+    SF-03  a page from a map file reads · revert is `RevertRefused(offline)` · rebuild is skipped `offline`
     SF-04  rebuild(browser, map=…) · the old keyword page= is a TypeError
     SF-05  Thresholds: the table's defaults · one value · out of range · not a number · a dict · the order
     SF-06  cache=: none · a folder (text · PathLike) · MemoryCache · a store of yours · anything else · cache_dir=
     SF-07  map() is one dict · spare_maps() a list · no request · copies
-    FP-01  mode · FP-02 delay · FP-03 the other fields · FP-04 pages() and pager · FP-05 no request, a map file, None
+    FP-01  browser · FP-02 delay · FP-03 the other fields · FP-04 pages() and pager · FP-05 no request, a map file, None
     SC-01  schema is what mapinfo.info says · SC-02 columns are the keys of a records() row · SC-03 no hints, pickling
 """
 
@@ -26,8 +25,8 @@ from unittest import mock
 
 from fake_server import FakeServer, KEY, handle_of, no_sleep
 from gathered import gathered
-from olssigo import (FetchMode, FetchPlan, MemoryCache, Olssigo, PageOptions, PagerKind, RobotsState, Schema,
-                     Thresholds, UnitKind, settings)
+from olssigo import (FetchHints, MemoryCache, Page, RobotsState, ScanFacts, UnitKind, errors, settings)
+from legacy import Kit as Olssigo
 from olssigo.cache import DiskCache
 from olssigo.mapinfo import info
 from test_paging import boards_html, boards_map
@@ -53,53 +52,19 @@ class Case(unittest.TestCase):
         return self.server.pages[handle_of(url)]["page_id"]
 
 
-class SF01OneWay(Case):
-
-    def test_SF01_every_name_of_a_page(self) -> None:
-        self.server.rescan_builder = lambda body, current: map_v2()
-        self.server.put(URL, body=map_v2(), extracted_at="2026-11-01T00:00:00Z", alias="Notices")
-        current = self.server.put(URL, body=map_v1(), extracted_at="2026-11-02T00:00:00Z")
-        kit = self.kit()
-        (line,) = kit.maps(group="default")
-        want = current["meta"]["id"]
-        for given in (line, self.page_id(URL), "Notices", want, URL):
-            with self.subTest(given=given if isinstance(given, str) else "line"):
-                self.assertEqual(kit.read(html_v1(), URL, map=given).map_id, want)
-                self.assertEqual(kit.fetch_plan(given).url, URL)
-                self.assertEqual(kit.schema(given).map_id, want)
-                self.assertIsNotNone(kit.capture_script(given))
-                self.assertEqual(kit.map(given)["meta"]["id"], want)
-                self.assertEqual(len(kit.spare_maps(given)), 1)
-                self.assertEqual(kit.options(given).page, self.page_id(URL))
-        sdk = self.kit(auto_replace=True)
-        self.assertEqual(sdk.rebuild(captured(html_v2()), map="Notices").status, "replaced")
-        self.assertEqual(sdk.revert("Notices").map_id, want, "revert takes an alias too")
-
-
-class SF02ReadWithoutUrl(Case):
-
-    def test_SF02_the_pages_address(self) -> None:
-        self.server.put(URL, body=map_v1(), alias="Notices")
-        kit = self.kit()
-        (line,) = kit.maps(group="default")
-        page = kit.read(html_v1(), map=line)
-        self.assertEqual((page.verdict, page.url), ("ok", URL))
-        other = self.kit(pages=[PageOptions("Notices", url=URL + "?mine=1")])
-        self.assertEqual(other.read(html_v1(), map="Notices").url, URL + "?mine=1", "PageOptions.url first")
-        with self.assertRaises(TypeError):
-            kit.read(html_v1())
-
-
 class SF03NoFileForTheServer(Case):
 
     def test_SF03_revert_and_rebuild(self) -> None:
         self.server.put(URL, body=map_v1())
-        kit = self.kit()
-        with self.assertRaises(ValueError):
-            kit.revert(map_v1())
-        with self.assertRaises(ValueError):
-            kit.rebuild(captured(html_v2()), map=map_v1())
-        self.assertEqual(kit.read(html_v1(), URL, map=map_v1()).verdict, "ok", "a read takes a map file")
+        page = Page.from_map(map_v1())
+        with self.assertRaises(errors.RevertRefused) as caught:
+            page.revert()
+        self.assertEqual(caught.exception.reason, "offline")
+        stale = page.read(html_v2(), url=URL)
+        self.assertEqual((stale.verdict, stale.should_rebuild, stale.rebuild_skip.reason), ("stale", False, "offline"))
+        done = stale.rebuild(captured(html_v2()))
+        self.assertEqual((done.status, done.reason, done.charged), ("skipped", "offline", False))
+        self.assertEqual(page.read(html_v1(), url=URL).verdict, "ok", "a page reads from a map file")
 
 
 class SF04Rebuild(Case):
@@ -108,40 +73,11 @@ class SF04Rebuild(Case):
         self.server.put(URL, body=map_v1())
         self.server.rescans_on = False
         kit = self.kit()
-        self.assertEqual(kit.rebuild(captured(html_v2()), map=URL).reason, "rescans_off")
+        self.assertEqual(kit.rebuild(captured(html_v2()), map=URL).reason, "server_off")
         with self.assertRaises(TypeError):
             kit.rebuild(page=captured(html_v2()))                                   # type: ignore[call-arg]
         with self.assertRaises(TypeError):
             kit.rebuild(captured(html_v2()), URL)                                    # type: ignore[misc]
-
-
-class SF05Thresholds(Case):
-
-    def test_SF05_the_object(self) -> None:
-        self.assertEqual(Thresholds().to_dict(), dict(settings.REISSUE_THRESHOLDS))
-        one = Thresholds(field_drop=0.7)
-        self.assertEqual(one.to_dict(), dict(settings.REISSUE_THRESHOLDS, field_drop=0.7))
-        for bad, error in (({"field_drop": 1.5}, ValueError), ({"record_ratio_high": 0.5}, ValueError),
-                           ({"pager_min_pages": 0}, ValueError), ({"field_drop": "high"}, TypeError),
-                           ({"stale_field_share": True}, TypeError),
-                           ({"field_empty_min_expected": -1}, ValueError)):
-            with self.subTest(bad), self.assertRaises(error):
-                Thresholds(**bad)
-        for make in (lambda: Olssigo(KEY, thresholds={"field_drop": 0.7}),
-                     lambda: PageOptions("Notices", thresholds={"field_drop": 0.7})):
-            with self.assertRaises(TypeError) as caught:
-                make()
-            self.assertIn("Thresholds(", str(caught.exception))
-
-    def test_SF05_the_order_takes_the_whole_object(self) -> None:
-        self.server.put(URL, body=map_v1(), alias="Notices")
-        two_of_three = html_v1(rows=2)
-        kit = self.kit(thresholds=Thresholds(record_ratio_low=0.9),
-                       pages=[PageOptions("Notices", thresholds=Thresholds(field_drop=0.9))])
-        self.assertEqual(kit.read(two_of_three, URL).verdict, "ok", "the page's object, whole — its ratio is 0.5")
-        self.assertEqual(kit.read(two_of_three, URL, thresholds=Thresholds(record_ratio_low=0.9)).verdict, "degraded")
-        with self.assertRaises(TypeError):
-            kit.read(two_of_three, URL, thresholds={"record_ratio_low": 0.9})
 
 
 class _Store:
@@ -226,18 +162,18 @@ class FP01Mode(Case):
     def test_FP01_the_rule(self) -> None:
         kit = self.kit()
         for units, fetch, want in (
-                ({"set_0": {"in_raw_html": True, "raw_missing_fields": []}}, {}, FetchMode.HTTP),
-                ({"set_0": {"in_raw_html": False, "raw_missing_fields": []}}, {}, FetchMode.BROWSER),
-                ({"set_0": {"in_raw_html": True, "raw_missing_fields": ["text"]}}, {}, FetchMode.BROWSER),
-                ({"set_0": {}}, {"js_rendered": True}, FetchMode.BROWSER),
-                ({"set_0": {}}, {"js_rendered": False}, FetchMode.UNKNOWN),
-                ({"set_0": {}}, {}, FetchMode.UNKNOWN),
+                ({"set_0": {"in_raw_html": True, "raw_missing_fields": []}}, {}, False),
+                ({"set_0": {"in_raw_html": False, "raw_missing_fields": []}}, {}, True),
+                ({"set_0": {"in_raw_html": True, "raw_missing_fields": ["text"]}}, {}, True),
+                ({"set_0": {}}, {"js_rendered": True}, True),
+                ({"set_0": {}}, {"js_rendered": False}, None),
+                ({"set_0": {}}, {}, None),
                 # MF-01 — every unit in the plain HTML and the fields not measured: no field known missing
-                ({"set_0": {"in_raw_html": True}}, {"js_rendered": False}, FetchMode.HTTP),
-                ({"set_0": {"in_raw_html": True}}, {"js_rendered": True}, FetchMode.HTTP),
-                ({"set_0": {"in_raw_html": False}}, {"js_rendered": False}, FetchMode.BROWSER)):
+                ({"set_0": {"in_raw_html": True}}, {"js_rendered": False}, False),
+                ({"set_0": {"in_raw_html": True}}, {"js_rendered": True}, False),
+                ({"set_0": {"in_raw_html": False}}, {"js_rendered": False}, True)):
             with self.subTest(units=units, fetch=fetch):
-                self.assertEqual(kit.fetch_plan(plan_map(units=units, fetch=fetch)).mode, want)
+                self.assertEqual(kit.fetch_plan(plan_map(units=units, fetch=fetch)).browser, want)
 
 
 class FP02Delay(Case):
@@ -275,32 +211,16 @@ class FP03Fields(Case):
         self.assertEqual(self.kit().fetch_plan(plan_map(robots={})).robots, RobotsState.UNKNOWN)
 
 
-class FP04Pages(Case):
-
-    def test_FP04_pages_and_pager(self) -> None:
-        self.server.put(URL, body=map_v1(), alias="Notices")
-        plan = self.kit().fetch_plan(URL)
-        self.assertEqual(plan.pager, PagerKind.NUMBERED)
-        self.assertEqual([p["url"] for p in plan.pages()], [f"{URL}?p={n}" for n in (1, 2, 3)])
-        self.assertEqual(len(plan.pages(upto=5)), 5)
-        off = self.kit(pages=[PageOptions("Notices", pagination=False)]).fetch_plan(URL)
-        self.assertEqual((off.pager, off.pages()), (None, []))
-        bare = copy.deepcopy(map_v1())
-        bare["extract"]["lists"][0]["paginations"] = []
-        none = self.kit().fetch_plan(bare)
-        self.assertEqual((none.pager, none.pages()), (None, []))
-
-
 class FP05NoServer(Case):
 
     def test_FP05_no_request_a_file_none(self) -> None:
         self.server.put(URL, body=map_v1())
         kit = self.kit()
         self.server.clear()
-        self.assertIsInstance(kit.fetch_plan(URL), FetchPlan)
-        self.assertIsInstance(kit.schema(URL), Schema)
-        self.assertIsInstance(kit.fetch_plan(map_v1()), FetchPlan)
-        self.assertIsInstance(kit.schema(map_v1()), Schema)
+        self.assertIsInstance(kit.fetch_plan(URL), FetchHints)
+        self.assertIsInstance(kit.schema(URL), ScanFacts)
+        self.assertIsInstance(kit.fetch_plan(map_v1()), FetchHints)
+        self.assertIsInstance(kit.schema(map_v1()), ScanFacts)
         self.assertIsNone(kit.fetch_plan(NO_MAP))
         self.assertIsNone(kit.schema(NO_MAP))
         self.assertEqual(self.server.seen(), [])
@@ -309,13 +229,13 @@ class FP05NoServer(Case):
 class SC01Schema(unittest.TestCase):
 
     def test_SC01_what_info_says(self) -> None:
-        from olssigo.plan import schema_of
+        from olssigo.plan import scan_of as schema_of
         from support import sample_map
         for name, raw in (("board", sample_map("board")), ("detail", sample_map("detail")), ("v2", map_v2())):
             with self.subTest(name):
                 described = info(raw).to_dict()["units"]
                 got = schema_of(raw)
-                self.assertEqual([u.list_key for u in got.units], [u["key"] for u in described])
+                self.assertEqual([u.key for u in got.units], [u["key"] for u in described])
                 for unit, d in zip(got.units, described, strict=True):
                     self.assertEqual(unit.kind, UnitKind(d["kind"]))
                     self.assertEqual([f["key"] for f in unit.fields], [f["key"] for f in d["fields"]])
@@ -329,9 +249,9 @@ class SC02Columns(Case):
     def columns_match(self, the_map: Any, html: str, **kw: Any) -> None:
         self.server.put(URL, body=the_map)
         kit = self.kit(**kw)
-        rows = kit.read(html, URL).records(all_units=True)
+        rows = kit.read(html, URL).rows(include_broken=True)
         self.assertTrue(rows)
-        by_unit = {u.list_key: list(u.columns) for u in kit.schema(URL).units}
+        by_unit = {u.key: list(u.columns) for u in kit.schema(URL).units}
         for row in rows:
             self.assertEqual(list(row), by_unit[row["list_key"]])
 
@@ -357,9 +277,9 @@ class SC02Columns(Case):
         kit = self.kit()
         html = ('<!doctype html><html><body><section><h2>Spec</h2><ul><li>A <span>1</span></li><li>B <span>2</span>'
                 '</li></ul></section><aside class="seller"><b class="nm">Shop</b></aside></body></html>')
-        rows = kit.read(html, url).records(all_units=True)
+        rows = kit.read(html, url).rows(include_broken=True)
         self.assertEqual({r["list_key"] for r in rows}, {"job_9c21.list_0", "job_9c21.rec_0"})
-        by_unit = {u.list_key: list(u.columns) for u in kit.schema(url).units}
+        by_unit = {u.key: list(u.columns) for u in kit.schema(url).units}
         for row in rows:
             self.assertEqual(list(row), by_unit[row["list_key"]])
 

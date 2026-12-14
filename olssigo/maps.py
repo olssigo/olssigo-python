@@ -103,7 +103,7 @@ def _new_sync() -> Dict[str, Any]:
             "cursor_at": None,       # wall-clock time that cursor was asked for — of two, the older is kept
             "next": None,            # where an unfinished change sync resumes
             "synced_at": None,       # wall-clock time of the last complete list or change sync
-            "sync_after": None,      # wall-clock time before which `maps()` does not ask for changes again
+            "sync_after": None,      # wall-clock time before which loading does not ask for changes again
             # what was loaded: "group:<id or default>" → {group, scope, next, done} · "pages" → {ids, done}
             "targets": {},
             "pages": {},             # page key → line (page_id · page_key · url · alias · group_id · map head · spares)
@@ -112,7 +112,7 @@ def _new_sync() -> Dict[str, Any]:
             "too_new": {}}           # map id → its version, for files newer than this SDK reads
 
 
-#: What `maps()` loads: ("group", a group id or "default") or ("pages", Page IDs).
+#: What loading takes: ("group", a group id or "default") or ("pages", Page IDs).
 Target = Tuple[str, Union[str, Tuple[str, ...]]]
 _PAGES = "pages"
 
@@ -281,7 +281,7 @@ def _identity(the_map: MapLike) -> Tuple[Optional[str], Optional[str]]:
 
 
 class _Kit:
-    """One snapshot of the page list — its lines and their indexes, made once and never changed. `maps()`, `adopt()`
+    """One snapshot of the page list — its lines and their indexes, made once and never changed. loading, `adopt()`
     and `revert()` make a new one and swap it in whole; a read keeps the one it started with."""
 
     __slots__ = ("state", "lines", "tree", "by_key", "by_page", "by_alias", "by_id", "by_base", "unpaged", "cut",
@@ -290,7 +290,7 @@ class _Kit:
     def __init__(self, state: Optional[Mapping[str, Any]], failed: Iterable[str] = ()) -> None:
         #: The sync state it was made from (None: nothing loaded) — never changed after this.
         self.state = state
-        #: Map ids `maps()` tried to download in this process and could not — their pages' reads say so.
+        #: Map ids loading tried to download in this process and could not — their pages' reads say so.
         self.failed = frozenset(failed)
         pages = (state or {}).get("pages") or {}
         self.tree: List[Mapping[str, Any]] = ((state or {}).get("groups") or {}).get("groups") or []
@@ -333,14 +333,14 @@ _NOTHING = _Kit(None)
 
 
 class _Maps:
-    """The maps behind `Olssigo`: the page list and its snapshot, the server calls of `maps()`, and the single
+    """The maps behind `Olssigo`: the page list and its snapshot, the server calls of loading, and the single
     map-file download the rebuild flow uses."""
 
     def __init__(self, client: Any) -> None:
         self._client = client
         self._wire = client._wire
         self._cache = client._cache
-        self._lock = threading.RLock()            # one maps() · adopt · revert at a time — reads never take it
+        self._lock = threading.RLock()            # one load · adopt · revert at a time — reads never take it
         self._swap_lock = threading.Lock()        # only to put a snapshot in place
         self._kit: Optional[_Kit] = None
 
@@ -396,7 +396,7 @@ class _Maps:
         return Map(body, line) if body is not None else None
 
     def spare_map(self, the_map: Map, map_id: str, head: Optional[Mapping[str, Any]] = None) -> Optional[Map]:
-        """A spare's map from the cache (`maps()` loads them with the current maps); None when not loaded."""
+        """A spare's map from the cache (loading takes them with the current maps); None when not loaded."""
         head = head or next((h for h in the_map.spares if h.get("map_id") == map_id), None)
         body = self._cache.body(map_id)
         if body is None:
@@ -407,7 +407,7 @@ class _Maps:
                         "extracted_at": (head or {}).get("extracted_at")}}
         return Map(body, line)
 
-    # ── maps(): the server ──────────────────────────────────────────────────────────────────────────────────────────
+    # ── loading: the server ──────────────────────────────────────────────────────────────────────────────────────────
     def lines(self, target: Target) -> List[Tuple[Dict[str, Any], Optional[str]]]:
         """Load (`load`) and give (line, group id) per page of `target` with a map, newest first."""
         kit, wanted, ids = self.load(target)
@@ -440,7 +440,6 @@ class _Maps:
         load the list of `target` when it is not loaded (and of any target whose groups changed), then batch-download
         the current and spare map files of `target` that are not cached. With no answer, the lines already loaded are
         used (`cached_maps`); a target never loaded raises."""
-        key = _target_key(target)
         with self._lock:
             state = self._state()
             before = {k: (ln.get("map") or {}).get("map_id") for k, ln in state["pages"].items()}
@@ -479,7 +478,6 @@ class _Maps:
                 kit = self._swap(state, failed | {m for m in earlier if not self._cache.has_body(m)})
             self._refreshed(before, kit)
             self._too_new(state, lines)
-            self._client._warn_unmatched(state, key)
             return kit, wanted, ids
 
     def _lists(self, state: Dict[str, Any], target: Target) -> bool:
@@ -720,7 +718,7 @@ class _Maps:
         return bool(old)
 
     def _too_new(self, state: Mapping[str, Any], lines: List[Mapping[str, Any]]) -> None:
-        """`map_too_new` once per page of this `maps()` with a map file newer than this SDK reads."""
+        """`map_too_new` once per page of this load with a map file newer than this SDK reads."""
         too_new = state.get("too_new") or {}
         if not too_new:
             return
@@ -730,7 +728,7 @@ class _Maps:
                 self._client._map_too_new(line, max(versions))
 
     def _refreshed(self, before: Mapping[str, Optional[str]], kit: _Kit) -> None:
-        """`map_refreshed` for each page whose current map is another than before this `maps()`."""
+        """`map_refreshed` for each page whose current map is another than before this load."""
         for line in kit.lines:
             old, new = before.get(line["page_key"]), line["map"].get("map_id")
             if old and new and old != new:
@@ -760,7 +758,7 @@ class _Maps:
 
     def remember(self, line: Mapping[str, Any]) -> None:
         """Put a page's new line (after adopt or revert) into the list, keeping its group (a map head does not carry
-        it), and swap in a new snapshot — the next read uses it without `maps()`."""
+        it), and swap in a new snapshot — the next read uses it without loading again."""
         with self._lock:
             state = self._cache.sync_state()
             if state is None and self._kit is not None and self._kit.state is not None:
@@ -786,6 +784,11 @@ class _Maps:
         state = self._cache.sync_state()
         line = (state or {}).get("pages", {}).get(page_key) or self.kit().by_key.get(page_key)
         return (line or {}).get("last_rebuild")
+
+    def loaded_rebuild(self, page_key: Optional[str]) -> Optional[Mapping[str, Any]]:
+        """The page's `last_rebuild` as this process holds it (loaded, or written by its own rebuilds) — no read of
+        the cache folder, for showing it; a rebuild asks `last_rebuild`."""
+        return (self.kit().by_key.get(page_key) or {}).get("last_rebuild") if page_key else None
 
     def mark_rebuilt(self, page_key: Optional[str], at: str, rescan_id: Optional[str] = None) -> None:
         """Write that this page was rebuilt at `at` (UTC `…Z`) by the rebuild `rescan_id` into its line, in the cache

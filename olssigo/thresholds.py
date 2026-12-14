@@ -1,4 +1,4 @@
-"""`Thresholds`: the verdict's thresholds, as one object (`Olssigo(thresholds=…)` · `PageOptions` · `read`)."""
+"""`Thresholds`: the verdict's thresholds, as one object (`Rules(thresholds=…)`)."""
 
 from __future__ import annotations
 

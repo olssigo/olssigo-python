@@ -66,7 +66,7 @@ class Ticket:
 
 @dataclass(frozen=True)
 class Outcome:
-    """The internal result of a rebuild. `status`: `pending`, `ready`, `replaced` (`map` is the page's current map),
+    """The internal result of a rebuild. `status`: `pending`, `ready`, `adopted` (`map` is the page's current map),
     `rejected` or `failed`. `candidate_hash`: the server's hash of the checked candidate (the server measured it from
     the material the rebuild sent — `map.meta.measured`)."""
     status: str
@@ -119,7 +119,7 @@ def rescan_spec(the_map: Any, node_limit: Optional[int] = None) -> RescanSpec:
     options = {"max_nodes": limit, "max_hidden_nodes": settings.CAPTURE_HIDDEN_NODE_LIMIT,
                "sensitive_query": list(settings.SENSITIVE_QUERY_NAMES),
                "wait_ms": int(settings.CAPTURE_WAIT_SECONDS * 1000),
-               "poll_ms": int(settings.CAPTURE_POLL_SECONDS * 1000), "probe": None,
+               "poll_ms": int(settings.CAPTURE_POLL_SECONDS * 1000),
                "raw": {"timeout_ms": int(settings.CAPTURE_RAW_TIMEOUT_SECONDS * 1000),
                        "max_bytes": settings.CAPTURE_RAW_MAX_BYTES, "max_elements": settings.CAPTURE_RAW_MAX_ELEMENTS,
                        "shape": {"digits_most_min": DIGITS_MOST_MIN, "length_short_max": LENGTH_SHORT_MAX,
@@ -165,7 +165,27 @@ def key_changes(previous: Any, candidate: Any) -> Dict[str, Any]:
     return out
 
 
-def keys_kept(changes: Mapping[str, Any]) -> bool:
-    """Whether every list, record and field key of the previous map carries over (new keys are allowed)."""
+class KeepCore(str):
+    """`Adopt.IF_CORE_KEPT` as the rebuilding code takes it: equal to `"if_core_kept"`, carrying the core field keys
+    (`core` — empty: every field key counts)."""
+    core: frozenset
+
+    def __new__(cls, core: Any = ()) -> "KeepCore":
+        made = super().__new__(cls, "if_core_kept")
+        made.core = frozenset(core)
+        return made
+
+
+def lost_keys(change: Mapping[str, Any], core: Any = frozenset()) -> list:
+    """The field keys a unit's change loses that count: its core field keys when it had any of them, else all."""
+    removed = list(change.get("removed") or [])
+    had = set(change.get("kept") or []) | set(removed)
+    mine = set(core) & had
+    return [k for k in removed if k in mine] if mine else removed
+
+
+def keys_kept(changes: Mapping[str, Any], core: Any = frozenset()) -> bool:
+    """Whether every list and record key of the previous map carries over, and every field key that counts — the core
+    field keys of a unit that had any of them, else every field key (new keys are allowed)."""
     return not changes["lists"]["removed"] and not changes["records"]["removed"] and \
-        all(not f["removed"] for f in changes["fields"].values())
+        all(not lost_keys(f, core) for f in changes["fields"].values())

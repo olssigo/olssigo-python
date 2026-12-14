@@ -1,6 +1,5 @@
-"""Events: what happened during a call, returned on its result (`page.events`, `result.events`, `maps().events`)
-and logged to the `olssigo` logger at or above `Olssigo(log_level=...)`. A raised read keeps them in
-`err.result.events`.
+"""Events: what happened during a call, returned on its result (`reading.events`, `result.events`, `pages.events`)
+and written to the `olssigo` logger at each event's level (`settings.EVENT_LEVELS`).
 """
 
 from __future__ import annotations

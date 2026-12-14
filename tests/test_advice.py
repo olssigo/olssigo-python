@@ -1,5 +1,6 @@
-"""`page.advice` through `Olssigo.read`: what to try next, cheapest first, with the evidence (`why`) and the values
-(`data`) — the verdict stays as it is. The rule table itself is checked case by case in its own test."""
+"""What a reading says to try next — `try_browser` · `retry_after` · `should_rebuild` — from the advice rules the
+SDK keeps inside (the rule table itself is checked case by case in its own test); the verdict stays as it
+is."""
 
 from __future__ import annotations
 
@@ -8,7 +9,8 @@ import unittest
 
 from fake_server import KEY, FakeServer, no_sleep
 from gathered import gathered
-from olssigo import Advice, AdviceKind, Olssigo, Verdict, errors
+from olssigo import Verdict
+from legacy import Kit as Olssigo
 from olssigo.advice import challenge_marks
 from olssigo.dom import parse
 from test_other_page import big_page, elements, limit_screen, sized_map
@@ -55,66 +57,45 @@ class ThroughTheKit(unittest.TestCase):
         self.kit.maps(group="default")
         self.server.clear()
 
-    def kinds(self, page) -> list:
-        return [a.kind for a in page.advice]
-
-    def test_too_many_requests_waits_then_slows_down(self) -> None:
+    def test_too_many_requests_says_when(self) -> None:
         page = self.kit.read(limit_screen(), URL, status=429, headers={"Retry-After": "120"})
-        self.assertEqual(page.verdict, Verdict.BLOCKED, "the verdict stays")
-        self.assertEqual(self.kinds(page), [AdviceKind.WAIT, AdviceKind.SLOW_DOWN])
-        wait, slow = page.advice
-        self.assertEqual(wait.data, {"retry_after": 120.0})
-        self.assertEqual(slow.data, {"delay": 3.0})
-        self.assertIn("http 429", wait.why)
-        self.assertEqual(wait.text, "The site asked to wait. Try again after retry_after seconds.")
+        self.assertEqual((page.verdict, page.retry_after, page.try_browser), (Verdict.BLOCKED, 120.0, False))
+        self.assertIn("http 429", [p.text for p in page.problems])
+        self.assertEqual(self.kit.page(URL).hints.delay, 3.0, "the delay you set for this site is in the hints")
 
     def test_a_503_that_asks_to_wait_carries_retry_after(self) -> None:
         page = self.kit.read(limit_screen(), URL, status=503, headers={"Retry-After": "60"})
-        self.assertEqual((page.retry_after, self.kinds(page)), (60.0, [AdviceKind.WAIT, AdviceKind.SLOW_DOWN]))
-        with self.assertRaises(errors.PageBlocked) as caught:
-            self.kit.read(limit_screen(), URL, status=503, headers={"Retry-After": "60"}, raise_on=(Verdict.BLOCKED,))
-        self.assertEqual(caught.exception.retry_after, 60.0)
+        self.assertEqual((page.retry_after, page.try_browser), (60.0, False))
         page = self.kit.read(limit_screen(), URL, status=503)
-        self.assertEqual((page.retry_after, self.kinds(page)), (None, [AdviceKind.RENDER, AdviceKind.CHANGE_NETWORK]))
+        self.assertEqual((page.retry_after, page.try_browser), (None, True), "no wait asked — try a browser")
 
-    def test_a_plain_block_screen_says_render_first(self) -> None:
+    def test_a_plain_block_screen_says_try_a_browser(self) -> None:
         page = self.kit.read(limit_screen(), URL)
-        self.assertEqual(page.verdict, Verdict.BLOCKED)
-        self.assertEqual(self.kinds(page), [AdviceKind.RENDER, AdviceKind.CHANGE_NETWORK])
-        render = page.advice[0]
-        self.assertEqual(render.data["viewport"], VIEWPORT, "the map's window size")
-        self.assertEqual(render.data["locale"], self.map["page"]["identity"]["locale"])
-        self.assertIn("read without a browser", render.why)
-        self.assertTrue(any(r.startswith("page elements") for r in render.why))
-        self.assertEqual(page.advice[1].data, {"proxy": None}, "no proxy set for this page")
+        self.assertEqual((page.verdict, page.try_browser), (Verdict.BLOCKED, True))
+        hints = self.kit.page(URL).hints
+        self.assertEqual((hints.viewport, hints.locale), (VIEWPORT, self.map["page"]["identity"]["locale"]),
+                         "open it with the map's window and languages")
 
-    def test_a_rendered_check_screen_says_challenge(self) -> None:
+    def test_a_rendered_check_screen_is_blocked_with_no_browser_to_try(self) -> None:
         page = self.kit.read(check_screen(), URL, rendered=True)
-        self.assertEqual(page.verdict, Verdict.BLOCKED)
-        self.assertTrue(page.challenge_marks)
-        self.assertEqual(self.kinds(page), [AdviceKind.CHALLENGE, AdviceKind.SLOW_DOWN])
-        self.assertIn("human-check marks on the page", page.advice[0].why)
+        self.assertEqual((page.verdict, page.challenge_marks, page.try_browser), (Verdict.BLOCKED, True, False))
 
-    def test_the_real_page_has_no_advice(self) -> None:
+    def test_the_real_page_says_nothing(self) -> None:
         page = self.kit.read(big_page(), URL)
-        self.assertEqual((page.verdict, page.advice), (Verdict.OK, []))
+        self.assertEqual((page.verdict, page.try_browser, page.retry_after), (Verdict.OK, False, None))
 
-    def test_a_broken_page_says_rescan(self) -> None:
+    def test_a_broken_page_says_rebuild_when_rebuilds_are_on(self) -> None:
         page = self.kit.read(big_page(record_tag="p"), URL)
-        self.assertEqual(self.kinds(page), [AdviceKind.RESCAN])
+        self.assertEqual((page.verdict, page.try_browser, page.should_rebuild), (Verdict.STALE, False, True))
 
-    def test_an_address_without_a_map_says_scan(self) -> None:
+    def test_an_address_without_a_map(self) -> None:
         page = self.kit.read("<html><body></body></html>", "https://elsewhere.test/x")
-        self.assertEqual(page.verdict, Verdict.NO_MAP)
-        self.assertEqual(self.kinds(page), [AdviceKind.SCAN])
+        self.assertEqual((page.verdict, page.try_browser, page.should_rebuild), (Verdict.NO_MAP, False, False))
 
-    def test_the_json_carries_the_advice(self) -> None:
-        page = self.kit.read(limit_screen(), URL)
-        data = json.loads(page.to_json())
-        self.assertEqual([a["kind"] for a in data["advice"]], ["render", "change_network"])
-        self.assertEqual(set(data["advice"][0]), {"kind", "text", "why", "data"})
-        self.assertIs(data["challenge_marks"], False)
-        self.assertIsInstance(page.advice[0], Advice)
+    def test_the_json_carries_no_advice(self) -> None:
+        data = json.loads(self.kit.read(limit_screen(), URL).to_json())
+        self.assertNotIn("advice", data)
+        self.assertEqual((data["try_browser"], data["challenge_marks"]), (True, False))
 
 
 if __name__ == "__main__":

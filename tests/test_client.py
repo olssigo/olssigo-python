@@ -10,7 +10,8 @@ import unittest
 from unittest import mock
 
 import olssigo
-from olssigo import Olssigo, settings
+from olssigo import settings
+from legacy import Kit as Olssigo
 from olssigo.events import Event
 from olssigo.errors import KeyRejected, ServerUnavailable
 from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, past, no_sleep, waited_out
@@ -113,8 +114,8 @@ class TheList(Case):
         self.assertNotIn(None, seen)
         self.server.clear()
         again = self.kit()                                     # a new Olssigo on the same folder = a new process
-        self.assertEqual([again.read(HTML, url).map_id for url in urls], seen, "read from the cache folder")
         again.maps(group="default")                                # within the interval: nothing missing, nothing asked
+        self.assertEqual([again.read(HTML, url).map_id for url in urls], seen, "read from the cache folder")
         self.assertEqual(self.server.seen(), [])
 
     def test_newest_extraction_first(self) -> None:
@@ -315,8 +316,6 @@ class Errors(Case):
             handle.write('{"meta": ')
         self.server.clear()
         kit = self.kit()                                         # another process — the file is broken
-        self.assertEqual(kit.read(HTML, "https://a.example/x").verdict, "no_map")
-        self.assertIn("map_not_loaded", [w.kind for w in self.warnings])
         kit.maps(group="default")                                           # within the interval: only the missing file
         self.assertEqual(kit.read(HTML, "https://a.example/x").map_id, made["meta"]["id"])
         self.assertEqual(self.server.batches(), [[made["meta"]["cause"]["job_id"]]])

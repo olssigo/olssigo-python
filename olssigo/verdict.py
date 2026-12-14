@@ -1,30 +1,73 @@
 """The verdict (is the map still right for this page?) and bot-protection evidence.
 
-Each unit gets one word, `blocked` > `stale` > `degraded` > `ok`, with its reasons and one `ReasonKind` per reason —
-made together here, never read back from the sentence; a page's word is the worst of its units'. Unknown values are
-never compared.
+Each unit gets one word, `blocked` > `stale` > `degraded` > `ok`, with its problems — each a `Problem` made with its
+kind, area, field and numbers, never read back from the sentence; a page's word is the worst of its units'. With a
+core (`Rules(core=…)`), a problem about a field or an area outside it is kept apart (`outside_core`) and gives no word.
+Unknown values are never compared.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, NamedTuple, Optional
 
-from olssigo.constants import ReasonKind as K
+from olssigo.constants import Area as A
+from olssigo.constants import ProblemKind as K
+from olssigo.problems import Problem
 
 ORDER = ("ok", "degraded", "stale", "blocked")
 BLOCKED_STATUS = (403, 429, 503)
 MAX_REASONS = 20
 KEY_CHARS = 40
 
-#: One reason: its kind and its sentence (the sentence is the rule table's).
-Reason = Tuple[K, str]
+#: Problems about the list itself: they count whatever the core says.
+ALWAYS = frozenset({K.NO_LISTS, K.NO_RECORDS, K.RECORD_NOT_FOUND, K.RECORD_MATCHED_MANY, K.EVERY_FIELD_EMPTY,
+                    K.STRUCTURE_CHANGED, K.FEWER_RECORDS, K.MORE_RECORDS})
+#: The areas `core=` may name — the others always count.
+CORE_AREAS = frozenset({A.LABEL, A.HEADER, A.HEADING, A.ACTION, A.PAGER, A.RENDERING})
+
+
+class Core(NamedTuple):
+    """What counts for a unit: its core field keys and the core areas. No field keys: every field counts."""
+    fields: FrozenSet[str]
+    areas: FrozenSet[A]
+
+
+def core_for(core: Optional[Core], keys: Iterable[str]) -> Optional[Core]:
+    """The core that applies to a unit with the field keys `keys`: None (everything counts) when there is no core,
+    or when it names field keys and none of them is in this unit — a map without them is judged as before."""
+    if core is None or not (core.fields or core.areas):
+        return None
+    have = set(keys)
+    mine = frozenset(k for k in core.fields if k in have)
+    if core.fields and not mine:
+        return None
+    return Core(mine, core.areas)
+
+
+def counts(problem: Problem, core: Optional[Core]) -> bool:
+    """Whether `problem` counts toward the word under `core`."""
+    if core is None or problem.kind is None or problem.kind in ALWAYS or problem.area in (A.RECORDS, A.RESPONSE):
+        return True
+    if problem.kind is K.FIELDS_EMPTY:                   # counted over the core fields already (`judge`)
+        return True
+    if problem.area is A.FIELD:
+        return not core.fields or problem.field in core.fields
+    return problem.area in core.areas
 
 
 class Judged(NamedTuple):
-    """One unit's verdict, its reasons (the rule table's sentences) and their kinds, in the same order."""
+    """One unit's verdict, the problems that gave it and those kept apart by the core, in the rule table's order."""
     word: str
-    reasons: List[str]
-    kinds: List[K]
+    problems: List[Problem]
+    outside: List[Problem]
+
+    @property
+    def reasons(self) -> List[str]:
+        return [p.text for p in self.problems]
+
+    @property
+    def kinds(self) -> List[Optional[K]]:
+        return [p.kind for p in self.problems]
 
 #: Each vendor's evidence, as the browser extension uses it: script addresses, cookie prefixes, headers, page text.
 VENDORS: List[Dict[str, Any]] = [
@@ -125,10 +168,15 @@ def _count(v: Any) -> Optional[int]:
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
+def _p(kind: K, area: A, text: str, field: Optional[str] = None, before: Any = None, now: Any = None) -> Problem:
+    """A problem; `before` · `now` as given — counts are whole numbers, shares are fractions."""
+    return Problem(kind, area, text, field, before, now)
+
+
 def other_page(baseline: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
-               thresholds: Mapping[str, float], single: bool) -> List[Reason]:
-    """The `blocked` reason when the page read is not the map's page (a block, check, sign-in or maintenance screen),
-    for a unit that already has a stale reason. ① The page shrank: its elements (body and below) against the map's
+               thresholds: Mapping[str, float], single: bool) -> List[Problem]:
+    """The `blocked` problem when the page read is not the map's page (a block, check, sign-in or maintenance screen),
+    for a unit that already has a stale problem. ① The page shrank: its elements (body and below) against the map's
     size of the same kind — a rendered read against `rendered_elements` (`rendered_shrink_ratio`), a plain one against
     `raw_elements` (`page_shrink_ratio`). ② With no size to compare, a rendered page has fewer elements than the
     records the list had at scan time (counted on a rendered page — a plain shell of a script-drawn list is smaller
@@ -140,104 +188,138 @@ def other_page(baseline: Mapping[str, Any], before: Mapping[str, Any], after: Ma
     size = _count(_get(before, "fetch", "rendered_elements" if rendered else "raw_elements"))
     if size is not None:
         ratio = thresholds["rendered_shrink_ratio" if rendered else "page_shrink_ratio"]
-        return [(K.PAGE_SHRANK, f"page elements {size} -> {elements}")] if elements < size * ratio else []
+        return [_p(K.PAGE_SHRANK, A.RESPONSE, f"page elements {size} -> {elements}", before=size, now=elements)] \
+            if elements < size * ratio else []
     records = _count(baseline.get("record_count"))
     if rendered and not single and records is not None and elements < records:
-        return [(K.PAGE_SMALLER_THAN_RECORDS, f"page elements {elements} < records {records}")]
+        return [_p(K.PAGE_SMALLER_THAN_RECORDS, A.RESPONSE, f"page elements {elements} < records {records}",
+                   before=records, now=elements)]
     return []
 
 
+def _fields_empty(judged: List[str], emptied: List[str], thresholds: Mapping[str, float]) -> Optional[Problem]:
+    if judged and emptied and len(emptied) / len(judged) >= thresholds["stale_field_share"]:
+        return _p(K.FIELDS_EMPTY, A.FIELD, f"{len(emptied)} of {len(judged)} fields empty", before=len(judged),
+                  now=len(emptied))
+    return None
+
+
 def judge(baseline: Mapping[str, Any], observed: Mapping[str, Any], before: Mapping[str, Any], after: Mapping[str, Any],
-          thresholds: Mapping[str, float], single: bool = False, counts: bool = True) -> Judged:
-    """(verdict, reasons, kinds) for one unit. `counts=False` (page 2 and later) skips the record-count comparison,
-    since a last page has fewer records by nature; zero records, empty fields and shapes still count."""
+          thresholds: Mapping[str, float], single: bool = False, counts_records: bool = True,
+          core: Optional[Core] = None) -> Judged:
+    """(verdict, problems, problems outside the core) for one unit. `counts_records=False` (page 2 and later) skips the
+    record-count comparison, since a last page has fewer records by nature; zero records, empty fields and shapes
+    still count. `core` is what counts for this unit (`core_for`) — None: everything."""
     baseline = baseline or {}
     observed = observed or {}
-    stale: List[Reason] = []
-    degraded: List[Reason] = []
+    stale: List[Problem] = []
+    degraded: List[Problem] = []
+    outside: List[Problem] = []
 
     # stale
     if single:
         count = _num(observed.get("match_count"))
         if count is not None and count == 0 and _num(baseline.get("match_count")) != 0:
-            stale.append((K.RECORD_NOT_FOUND, "record not found"))
+            stale.append(_p(K.RECORD_NOT_FOUND, A.RECORDS, "record not found", now=0))
         elif count is not None and count >= 2:
-            stale.append((K.RECORD_MATCHED_MANY, f"record matched {int(count)}"))
+            stale.append(_p(K.RECORD_MATCHED_MANY, A.RECORDS, f"record matched {int(count)}", now=int(count)))
     else:
         if _num(observed.get("list_count")) == 0 and _num(baseline.get("list_count")) != 0:
-            stale.append((K.NO_LISTS, "no lists matched"))
+            stale.append(_p(K.NO_LISTS, A.RECORDS, "no lists matched"))
         count = _num(observed.get("record_count"))
         if count is not None and count == 0 and _num(baseline.get("record_count")) != 0:
-            stale.append((K.NO_RECORDS, "no records matched"))
+            stale.append(_p(K.NO_RECORDS, A.RECORDS, "no records matched"))
     if observed.get("all_empty") is True:
-        stale.append((K.EVERY_FIELD_EMPTY, "every field empty"))
+        stale.append(_p(K.EVERY_FIELD_EMPTY, A.FIELD, "every field empty"))
     b_fields = baseline.get("fields") or {}
     o_fields = observed.get("fields") or {}
     judged = [k for k, b in b_fields.items() if isinstance(b, Mapping) and (_rate(b) or 0) > 0 and _num(o_fields.get(k)) is not None]  # noqa: E501
     emptied = [k for k in judged if _num(o_fields[k]) >= 1.0]  # type: ignore[operator]
-    if judged and emptied and len(emptied) / len(judged) >= thresholds["stale_field_share"]:
-        stale.append((K.FIELDS_EMPTY, f"{len(emptied)} of {len(judged)} fields empty"))
+    every = _fields_empty(judged, emptied, thresholds)
+    if core is not None and core.fields:
+        mine = _fields_empty([k for k in judged if k in core.fields], [k for k in emptied if k in core.fields],
+                             thresholds)
+        if mine is not None:
+            stale.append(mine)
+        if every is not None and (mine is None or every.text != mine.text):
+            outside.append(every)
+    elif every is not None:
+        stale.append(every)
     b_count = _num(baseline.get("match_count" if single else "record_count"))
     o_count = _num(observed.get("match_count" if single else "record_count"))
     b_hash, o_hash = baseline.get("structure_hash"), observed.get("structure_hash")
     shape_changed = isinstance(b_hash, str) and isinstance(o_hash, str) and b_hash != o_hash
     if not single and shape_changed and b_count is not None and o_count is not None and o_count < b_count:
-        stale.append((K.STRUCTURE_CHANGED, "structure changed"))
+        stale.append(_p(K.STRUCTURE_CHANGED, A.RECORDS, "structure changed", before=int(b_count),
+                        now=int(o_count)))
 
     # degraded
-    if counts and not single and b_count and o_count is not None and o_count > 0:
+    if counts_records and not single and b_count and o_count is not None and o_count > 0:
         ratio = o_count / b_count
         if ratio < thresholds["record_ratio_low"]:
-            degraded.append((K.FEWER_RECORDS, f"records {int(b_count)} -> {int(o_count)}"))
+            degraded.append(_p(K.FEWER_RECORDS, A.RECORDS, f"records {int(b_count)} -> {int(o_count)}",
+                               before=int(b_count), now=int(o_count)))
         if shape_changed and ratio > thresholds["record_ratio_high"]:
-            degraded.append((K.MORE_RECORDS, f"more records {int(b_count)} -> {int(o_count)}"))
+            degraded.append(_p(K.MORE_RECORDS, A.RECORDS, f"more records {int(b_count)} -> {int(o_count)}",
+                               before=int(b_count), now=int(o_count)))
     shapes = observed.get("shapes") or {}
     same = observed.get("same_values") or {}
     for k, b in b_fields.items():
         if not isinstance(b, Mapping):
             continue
         miss = _num(o_fields.get(k))
-        if field_emptied(_rate(b), miss, None if single else _num(observed.get("row_count")), thresholds):
-            degraded.append((K.FIELD_MISS, f"field {_key(k)} miss {miss:.2f}"))
+        rate = _rate(b)
+        if field_emptied(rate, miss, None if single else _num(observed.get("row_count")), thresholds):
+            degraded.append(_p(K.FIELD_MISS, A.FIELD, f"field {_key(k)} miss {miss:.2f}", field=k,
+                               before=round(1 - rate, 4) if rate is not None else None, now=miss))
         was, now = b.get("shape"), shapes.get(k)
         if isinstance(was, Mapping) and isinstance(now, Mapping):
             if any((part, was.get(part), now.get(part)) in _JUMPS for part in ("digits", "length")):
-                degraded.append((K.FIELD_SHAPE, f"field {_key(k)} shape changed"))
+                degraded.append(_p(K.FIELD_SHAPE, A.FIELD, f"field {_key(k)} shape changed", field=k))
         if b.get("same_in_all") is False and same.get(k) is True:
-            degraded.append((K.FIELD_SAME, f"field {_key(k)} same in all rows"))
+            degraded.append(_p(K.FIELD_SAME, A.FIELD, f"field {_key(k)} same in all rows", field=k))
     hashes = observed.get("hashes") or {}
-    for group, word, field in (("headers", "header", "text_hash"), ("fields", "label", "label_hash"),
-                               ("headings", "heading", "label_hash"), ("actions", "action", "label_hash")):
+    for group, word, area, field in (("headers", "header", A.HEADER, "text_hash"),
+                                     ("fields", "label", A.LABEL, "label_hash"),
+                                     ("headings", "heading", A.HEADING, "label_hash"),
+                                     ("actions", "action", A.ACTION, "label_hash")):
         for k, b in (baseline.get(group) or {}).items():
             was = b.get(field) if isinstance(b, Mapping) else None
             now = (hashes.get(group) or {}).get(k)
             if isinstance(was, str) and isinstance(now, str) and was != now:
-                degraded.append((K.TEXT_CHANGED, f"{word} {_key(str(k))} changed"))
+                degraded.append(_p(K.TEXT_CHANGED, area, f"{word} {_key(str(k))} changed",
+                                   field=str(k) if area is A.LABEL else None))
     r_before, r_after = _get(before, "fetch", "js_rendered"), _get(after, "fetch", "js_rendered")
     if isinstance(r_before, bool) and isinstance(r_after, bool) and r_before != r_after:
-        degraded.append((K.RENDERING_CHANGED, "rendering changed"))
+        degraded.append(_p(K.RENDERING_CHANGED, A.RENDERING, "rendering changed", before=int(r_before),
+                           now=int(r_after)))
     pagers = baseline.get("paginations") or {}
     if _num(observed.get("pagers_found")) == 0 and any(
             (_num(_get(p, "last_linked_page")) or 0) >= thresholds["pager_min_pages"] for p in pagers.values()):
-        degraded.append((K.PAGER_GONE, "pager gone"))
+        degraded.append(_p(K.PAGER_GONE, A.PAGER, "pager gone"))
+
+    if core is not None:
+        outside += [p for p in stale + degraded if not counts(p, core)]
+        stale = [p for p in stale if counts(p, core)]
+        degraded = [p for p in degraded if counts(p, core)]
 
     # blocked
-    blocked: List[Reason] = []
+    blocked: List[Problem] = []
     if _get(after, "permission", "robots", "disallowed") is True and _get(before, "permission", "robots", "disallowed") is not True:  # noqa: E501
-        blocked.append((K.ROBOTS, "robots.txt now disallows"))
+        blocked.append(_p(K.ROBOTS, A.RESPONSE, "robots.txt now disallows"))
     if _get(after, "identity", "session", "required") is True and _get(before, "identity", "session", "required") is not True:  # noqa: E501
-        blocked.append((K.SIGN_IN, "sign-in now required"))
+        blocked.append(_p(K.SIGN_IN, A.RESPONSE, "sign-in now required"))
     if stale and _get(after, "network", "antibot", "detected") is True and \
             _get(before, "network", "antibot", "detected") is not True:
-        blocked.append((K.BOT_PROTECTION, "bot protection appeared"))
+        blocked.append(_p(K.BOT_PROTECTION, A.RESPONSE, "bot protection appeared"))
     blocked.extend(other_page(baseline, before, after, thresholds, single) if stale else [])
     status = _get(after, "fetch", "status")
     if status in BLOCKED_STATUS:
-        blocked.append((K.HTTP_STATUS, f"http {status}"))
+        blocked.append(_p(K.HTTP_STATUS, A.RESPONSE, f"http {status}", now=status))
 
-    reasons = (blocked + stale + degraded)[:MAX_REASONS]
+    problems = (blocked + stale + degraded)[:MAX_REASONS]
     word = "blocked" if blocked else "stale" if stale else "degraded" if degraded else "ok"
-    return Judged(word, [text for _, text in reasons], [kind for kind, _ in reasons])
+    return Judged(word, problems, outside[:MAX_REASONS])
 
 
 def worst(words: Iterable[str]) -> str:

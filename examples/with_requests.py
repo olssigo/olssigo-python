@@ -3,51 +3,47 @@
     pip install olssigo requests
     python with_requests.py
 
-Your script keeps fetching, scheduling and storing — from its own address list. `maps(group=…)` loads the maps of the
-group your pages are in at the start of a round (the server is asked what changed at most every few minutes); Olssigo
-then reads what you fetched without the server and says whether the data can be used. Without `map=` the map is found
-by the address among the maps loaded: a convenience for when there is one map on that path (`with_maps.py` takes the
-addresses from your maps and reads each with its own).
+Your script keeps fetching, scheduling and storing. The pages are the ones you scanned into a group: a page you scan
+into it is collected from the next run without a change here. Loading asks the server what changed at most every few
+minutes; reading never asks it.
 """
 
 from __future__ import annotations
 
 import json
 import sys
+import time
 
 import requests
 
-from olssigo import Olssigo                                   # olssigo
+from olssigo import Olssigo, Rules                            # olssigo
 
 API_KEY = "olg_..."                                           # olssigo — web console → API key
-GROUP = "grp_city"                       # a group id from the console, or "default" — maps() loads only that group
-URLS = ["https://board.example/list"]
+GROUP = "grp_..."                        # your group ID (group menu · Copy group ID), or "default"
+RULES = Rules(core=("title", "date"))    # the fields that matter — as your maps name them
 DELAY_SECONDS = 2.0
 
 
-def save(url, rows):
+def save(page, rows):
     for row in rows:
-        sys.stdout.write(json.dumps(dict(row, url=url), ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps(dict(row, page=page.id), ensure_ascii=False) + "\n")
 
 
-def log(url, verdict, reasons):
-    sys.stderr.write(f"{url}: {verdict} {reasons}\n")
+def log(page, verdict, problems):
+    sys.stderr.write(f"{page.name or page.id}: {verdict} {problems}\n")
 
 
-def scrape(olssigo, urls, *, sleep=None):
-    """One round over your pages — your loop, your storage."""
-    olssigo.maps(group=GROUP)                                 # olssigo — load the maps of your pages' group
-    for url in urls:
-        response = requests.get(url, timeout=30)
-        page = olssigo.read(response.content, url=url, status=response.status_code,       # olssigo
-                            headers=dict(response.headers), final_url=response.url)
-        save(url, page.records())                             # the units that read (ok · degraded)
-        if not page.ok:
-            log(url, page.verdict, page.reasons)
+def scrape(olssigo, *, sleep=None):
+    """One round over the group's pages — your loop, your storage."""
+    for page in olssigo.group(GROUP, rules=RULES):            # olssigo — the pages and their maps
+        response = requests.get(page.url, timeout=30)
+        reading = page.read(response)                         # olssigo — body, status, headers, final address
+        save(page, reading.rows())                            # the units that read (ok · degraded)
+        if not reading.usable:
+            log(page, reading.verdict, [p.text for p in reading.problems])
         if sleep:
-            sleep(DELAY_SECONDS)
+            sleep(page.hints.delay or DELAY_SECONDS)
 
 
 if __name__ == "__main__":
-    import time
-    scrape(Olssigo(api_key=API_KEY), URLS, sleep=time.sleep)   # olssigo
+    scrape(Olssigo(api_key=API_KEY), sleep=time.sleep)        # olssigo

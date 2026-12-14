@@ -8,8 +8,8 @@ once, the screens kept for rebuilds, and maps newer than this SDK reads.
 - SD-03 — a finished rebuild's captured screen is dropped; a limit holds the rest.
 - SD-04 — every request says the newest map version this SDK reads; a newer map is `no_map` with `map_too_new`, read
   with a spare this SDK reads when there is one, and never an exception (but for a map file you pass).
-- SD-05 — the result types import from `olssigo`; `spares` is True or False; a Page ID that names no page leaves the
-  address empty; `revert()` gives a `MapLine`. (The examples' process pool and robots.txt: `test_examples`.)
+- SD-05 — the result types import from `olssigo`; a Page ID that names no page has no line. (The examples' process
+  pool and robots.txt: `test_examples`.)
 - SD-06 — the waits before a request is sent again are spread at random (`RETRY_JITTER`), so clients that failed
   together do not come back together; a server's `Retry-After` is only lengthened, and judged against
   `RETRY_AFTER_MAX_SECONDS` before the spread.
@@ -24,9 +24,11 @@ from unittest import mock
 
 from fake_server import FakeServer, KEY, handle_of, no_sleep
 from gathered import gathered
-from olssigo import (MapLine, MapList, MapRole, MemoryCache, Olssigo, Page, PageOptions, Rebuild, RebuildReason,
-                     Verdict, errors, settings)
+from olssigo import (Adopt, MapRole, MemoryCache, Olssigo as Connection, Page, PageSet, Reading, RebuildReason,
+                     RebuildResult, RebuildRules, Rules, Verdict, errors, settings)
+from legacy import Kit as Olssigo
 from world import URL, captured, html_v1, html_v2, map_v1, map_v2
+from support import texts
 
 OTHER = "https://board.example/other"
 THIRD = "https://board.example/third"
@@ -37,18 +39,6 @@ def newer(m: Dict[str, Any]) -> Dict[str, Any]:
     m = copy.deepcopy(m)
     m["meta"]["version"] = settings.MAP_VERSION_MAX + 1
     return m
-
-
-class Browser:
-    """A Playwright-like sync page on the map's page — `rebuild()` asks the server's model list first."""
-
-    def __init__(self, html: str) -> None:
-        self.url = URL
-        self.viewport_size = {"width": 1440, "height": 900}
-        self._html = html
-
-    def evaluate(self, script: str) -> Dict[str, Any]:
-        return captured(self._html)
 
 
 class Case(unittest.TestCase):
@@ -115,7 +105,7 @@ class SD01ServerMismatch(Case):
     def test_SD01_nothing_of_the_request_layer_gets_out(self) -> None:
         """Every public call, with every path answering 400 · 403 · 404 · 409 · 422 · 426 · 429 (with the codes the
         SDK handles somewhere, and others): it returns, or raises an `olssigo.errors` error."""
-        answers = [(400, "bad_request"), (403, "not_sdk_map"), (403, "rescans_off"), (404, None), (404, "not_found"),
+        answers = [(400, "bad_request"), (403, "not_sdk_map"), (403, "server_off"), (404, None), (404, "not_found"),
                    (409, "candidate_changed"), (409, "conflict"), (422, "node_limit_exceeded"),
                    (422, "validation_failed"), (426, "client_too_old"), (426, "client_outdated"),
                    (429, "same_page"),
@@ -135,46 +125,62 @@ class SD01ServerMismatch(Case):
 
     def calls(self) -> List[Any]:
         """(name, set-up) per public call: the set-up runs with the server answering, and gives the call to make."""
-        def loaded(**kw: Any) -> Olssigo:
-            return self.kit(cache=MemoryCache(), **kw)
+        def connection() -> Connection:
+            return Connection(KEY, base_url=self.server.url, cache=MemoryCache())
 
-        def fresh(name: str) -> Callable[[], Callable[[], Any]]:
-            def setup() -> Callable[[], Any]:
-                kit = loaded()
-                return lambda: getattr(kit, name)(URL)
-            return setup
+        def page(**rebuild: Any) -> Page:
+            (one,) = connection().group("default", rules=Rules(rebuild=RebuildRules(**rebuild)))
+            return one
 
-        def maps() -> Callable[[], Any]:
-            kit = self.kit(loaded=False, cache=MemoryCache())
-            return lambda: kit.maps(group="default")
+        def group() -> Callable[[], Any]:
+            olssigo_ = connection()
+            return lambda: olssigo_.group("default")
+
+        def pages() -> Callable[[], Any]:
+            olssigo_ = connection()
+            page_id = self.server.pages[handle_of(URL)]["page_id"]
+            return lambda: olssigo_.pages([page_id])
+
+        def refresh() -> Callable[[], Any]:
+            found = connection().group("default")
+
+            def again() -> Any:
+                with mock.patch("olssigo.maps.time", lambda: 10 ** 10):      # past the interval: asked again
+                    return found.refresh()
+            return again
 
         def read() -> Callable[[], Any]:
-            kit = loaded()
-            return lambda: kit.read(html_v1(), URL)
+            one = page()
+            return lambda: one.read(html_v1(), url=URL)
+
+        def of_page(name: str) -> Callable[[], Callable[[], Any]]:
+            def setup() -> Callable[[], Any]:
+                one = page()
+                return lambda: getattr(one, name)() if name == "capture_script" else getattr(one, name)
+            return setup
 
         def rebuild() -> Callable[[], Any]:
-            kit = loaded()
-            return lambda: kit.rebuild(Browser(html_v2()))       # the model list, then the submit
+            reading = page().read(html_v2(), url=URL)
+            return lambda: reading.rebuild(captured(html_v2()))      # the model list, then the submit
 
-        def rebuild_result() -> Callable[[], Any]:
-            kit = loaded()
-            ticket = kit.rebuild(captured(html_v2()), wait=0).ticket
-            return lambda: kit.rebuild_result(ticket, wait=0)
+        def resume() -> Callable[[], Any]:
+            reading = page().read(html_v2(), url=URL)
+            self.assertIn(reading.rebuild(captured(html_v2())).status, ("pending", "ready"), "an open rebuild")
+            return lambda: reading.rebuild(captured(html_v2()))
 
         def adopt() -> Callable[[], Any]:
-            kit = loaded()
-            ready = kit.rebuild(captured(html_v2()), wait=60)
+            ready = page(wait_seconds=60).read(html_v2(), url=URL).rebuild(captured(html_v2()))
             self.assertEqual(ready.status, "ready")
-            return lambda: kit.adopt(ready)
+            return lambda: ready.adopt()
 
         def revert() -> Callable[[], Any]:
-            kit = loaded(auto_replace=True)
-            self.assertEqual(kit.rebuild(captured(html_v2()), wait=60).status, "replaced")
-            return lambda: kit.revert(URL)
+            one = page(adopt=Adopt.ALWAYS, wait_seconds=60)
+            self.assertEqual(one.read(html_v2(), url=URL).rebuild(captured(html_v2())).status, "adopted")
+            return lambda: one.revert()
 
-        return [("maps", maps), ("read", read), *[(n, fresh(n)) for n in ("fetch_plan", "schema", "map", "spare_maps",
-                                                                        "options", "capture_script")],
-                ("rebuild", rebuild), ("rebuild_result", rebuild_result), ("adopt", adopt), ("revert", revert)]
+        return [("group", group), ("pages", pages), ("refresh", refresh), ("read", read),
+                *[(n, of_page(n)) for n in ("hints", "scan", "map", "capture_script")],
+                ("rebuild", rebuild), ("resume", resume), ("adopt", adopt), ("revert", revert)]
 
 
 class SD02BatchAgain(Case):
@@ -194,7 +200,7 @@ class SD02BatchAgain(Case):
         self.assertEqual(page.verdict, Verdict.NO_MAP)
         (event,) = [e for e in page.events if e.kind == "map_not_loaded"]
         self.assertEqual(event.data["cause"], "download_failed")
-        self.assertEqual(page.reasons, ["this page's map file could not be downloaded — call maps() again"])
+        self.assertEqual(texts(page.problems), ["this page's map file could not be downloaded — call pages.refresh()"])
         kit.maps(group="default")                                           # within the interval: only the missing file
         self.assertEqual(kit.read(html_v1(), URL).verdict, Verdict.OK)
 
@@ -218,12 +224,12 @@ class SD02BatchAgain(Case):
         self.assertEqual(self.posts("/v1/sdk/rescans"), 1)
         ready = kit.rebuild(captured(html_v2()), wait=60)          # the failed submit wrote no last_rebuild
         self.assertEqual(ready.status, "ready")
-        adopt = f"/v1/sdk/rescans/{ready.ticket['id']}/adopt"
+        adopt = f"/v1/sdk/rescans/{ready.id}/adopt"
         self.server.fail(503, path=adopt, exact=True)
         with self.assertRaises(errors.ServerUnavailable):
             kit.adopt(ready)
         self.assertEqual(self.posts(adopt), 1)
-        self.assertEqual(kit.adopt(ready).status, "replaced")
+        self.assertEqual(kit.adopt(ready).status, "adopted")
         revert = f"/v1/sdk/maps/{kit.maps(group='default')[0].job_id}/revert"
         self.server.fail(503, path=revert, exact=True)
         with self.assertRaises(errors.ServerUnavailable):
@@ -237,7 +243,7 @@ class SD03Screens(Case):
         return list(kit._rebuilds._screens)
 
     def test_SD03_finished_rebuilds_drop_their_screen(self) -> None:
-        cases = [("replaced", map_v2(), {"auto_replace": True}), ("rejected", map_v1(), {}), ("ready", map_v2(), {})]
+        cases = [("adopted", map_v2(), {"auto_replace": True}), ("rejected", map_v1(), {}), ("ready", map_v2(), {})]
         for status, candidate, kw in cases:
             with self.subTest(status):
                 self.serve()
@@ -245,32 +251,10 @@ class SD03Screens(Case):
                 kit = self.kit(**kw)
                 result = kit.rebuild(captured(html_v2()), wait=60)
                 self.assertEqual(result.status, status)
-                self.assertEqual(self.screens(kit), [result.ticket["id"]] if status == "ready" else [])
+                self.assertEqual(self.screens(kit), [result.id] if status == "ready" else [])
                 if status == "ready":
                     kit.adopt(result)
                     self.assertEqual(self.screens(kit), [], "adopted: the screen goes")
-
-    def test_SD03_failed_and_pending(self) -> None:
-        kit = self.kit()
-        pending = kit.rebuild(captured(html_v2()))
-        self.assertEqual(pending.status, "pending")
-        self.assertEqual(self.screens(kit), [pending.ticket["id"]], "pending: kept for the check")
-        self.server.finish_rescan(pending.ticket["id"], failed=True)
-        self.assertEqual(kit.rebuild_result(pending.ticket).status, "failed")
-        self.assertEqual(self.screens(kit), [])
-
-    def test_SD03_the_oldest_go_past_the_limit(self) -> None:
-        self.server.put(OTHER, body=map_v1())
-        self.server.put(THIRD, body=map_v1())
-        with mock.patch.object(settings, "RESCAN_SCREENS_MAX", 2):
-            kit = self.kit()
-            tickets = [kit.rebuild(captured(html_v2(), url=u)).ticket for u in (URL, OTHER, THIRD)]
-            self.assertEqual(self.screens(kit), [tickets[1]["id"], tickets[2]["id"]])
-        self.server.finish_rescan(tickets[0]["id"], map_v2())
-        unchecked = kit.rebuild_result(tickets[0])
-        self.assertEqual((unchecked.status, unchecked.checked), ("ready", False), "its screen is gone")
-        checked = kit.rebuild_result(tickets[0], captured=captured(html_v2()))
-        self.assertEqual((checked.status, checked.checked), ("ready", True), "goes on with captured=")
 
 
 class SD04TooNew(Case):
@@ -312,8 +296,8 @@ class SD04TooNew(Case):
         self.assertEqual((page.map_role, page.map_id), (MapRole.SPARE, self.human["meta"]["id"]))
         self.assertEqual([e.kind for e in page.events if e.kind in ("map_too_new", "spare_used")],
                          ["map_too_new", "spare_used"])
-        self.assertEqual(kit.fetch_plan(URL).url, URL, "the plan of the spare it reads")
-        self.assertEqual([u.list_key for u in kit.schema(URL).units], ["job_7f3a.list_0"])
+        self.assertIsNotNone(kit.page(URL).hints, "the hints of the spare it reads")
+        self.assertEqual([u.key for u in kit.schema(URL).units], ["job_7f3a.list_0"])
         self.assertIsNone(kit.capture_script(URL), "a rebuild of a newer map is not for this SDK")
         self.assertEqual(kit.read(html_v1(), URL, spares=False).verdict, Verdict.NO_MAP, "spares=False: none")
 
@@ -322,7 +306,7 @@ class SD04TooNew(Case):
         self.server.rescan_builder = lambda body, current: newer(map_v2())
         result = kit.rebuild(captured(html_v2()), wait=60)
         self.assertEqual((result.status, result.reason), ("rejected", RebuildReason.SDK_TOO_OLD))
-        rejected = [e for e in result.events if e.kind == "rescan_rejected"]
+        rejected = [e for e in result.events if e.kind == "rebuild_rejected"]
         self.assertEqual(rejected[0].data["reason"], "sdk_too_old")
         self.assertEqual(self.server.declined(), [], "left on the server for a newer SDK")
         self.server.fail(426, path="/v1/sdk/rescans", exact=True, code="client_too_old")
@@ -342,43 +326,21 @@ class SD04TooNew(Case):
             self.kit(loaded=False).read(html_v1(), URL, map=newer(map_v1()))
 
 
-
 class SD05Surface(Case):
 
     def test_SD05_the_result_types(self) -> None:
-        kit = self.kit(loaded=False)
-        lines = kit.maps(group="default")
-        self.assertIsInstance(lines, MapList)
-        self.assertIsInstance(lines[0], MapLine)
-        self.assertIsInstance(kit.read(html_v1(), URL), Page)
-        self.assertIsInstance(kit.rebuild(captured(html_v2())), Rebuild)
-
-    def test_SD05_spares_is_true_or_false(self) -> None:
-        for make in (lambda: Olssigo(KEY, spares="yes"), lambda: PageOptions("Notices", spares="yes"),
-                     lambda: self.kit().read(html_v1(), URL, spares="yes")):
-            with self.assertRaises(TypeError):
-                make()
-        self.assertTrue(PageOptions("Notices", spares=True).spares)
+        rules = Rules(rebuild=RebuildRules())
+        pages = Connection(KEY, base_url=self.server.url, cache=MemoryCache()).group("default", rules=rules)
+        self.assertIsInstance(pages, PageSet)
+        self.assertIsInstance(pages[0], Page)
+        reading = pages[0].read(html_v2(), url=URL)
+        self.assertIsInstance(reading, Reading)
+        self.assertIsInstance(reading.rebuild(captured(html_v2())), RebuildResult)
 
     def test_SD05_a_page_id_with_no_page(self) -> None:
         missing = "pg_" + "0" * 32
-        page = self.kit().read(html_v1(), map=missing)
-        self.assertEqual(page.verdict, Verdict.NO_MAP)
-        self.assertIsNone(page.to_dict()["url"], "not the Page ID in the address")
-        self.assertEqual(page.reasons, [f"no page {missing}"])
-
-    def test_SD05_revert_gives_a_line(self) -> None:
-        self.server.rescan_builder = lambda body, current: map_v2()
-        page_id = self.server.pages[handle_of(URL)]["page_id"]
-        kit = self.kit(auto_replace=True, pages=[PageOptions(page_id, extra={"team": "news"})])
-        kit.rebuild(captured(html_v2()), wait=60)
-        back = kit.revert(URL)
-        self.assertIsInstance(back, MapLine)
-        self.assertEqual((back.map_id, back.options.extra), (self.human["meta"]["id"], {"team": "news"}))
-        self.assertEqual(back.to_dict()["events"][0]["kind"], "map_reverted")
-        (line,) = kit.maps(group="default")
-        self.assertEqual({k: v for k, v in back.to_dict().items() if k != "events"}, line.to_dict())
-
+        pages = Connection(KEY, base_url=self.server.url, cache=MemoryCache()).pages([missing])
+        self.assertEqual((len(pages), list(pages)), (0, []), "no line for a page that is not there")
 
 
 class SD06SpreadWaits(Case):

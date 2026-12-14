@@ -1,4 +1,4 @@
-"""Reads without the server: `read` · `hints` · `map` · `options` · `capture_script` work from what `maps()` loaded
+"""Reads without the server: `read` · `hints` · `scan` · `map` · `capture_script` work from what `group()` loaded
 (in this process, else in the cache folder). `maps()` takes the whole page list, the map files of the groups asked for
 in batches, and waits the interval the server gives — kept in the cache folder for every process.
 
@@ -38,7 +38,8 @@ from unittest import mock
 
 from fake_server import FakeServer, KEY, handle_of, later, no_sleep, past, waited_out
 from gathered import gathered
-from olssigo import MemoryCache, Olssigo, errors, page_key, settings
+from olssigo import MemoryCache, Olssigo as Connection, Page, errors, page_key, settings
+from legacy import Kit as Olssigo
 import olssigo.maps
 from olssigo.maps import _after, _Kit
 from world import URL, captured, html_v1, html_v2, map_v1, map_v2
@@ -103,7 +104,7 @@ class KT01LoadedKit(Case):
         self.assertEqual(kit.map(URL)["meta"]["id"], current["meta"]["id"])
         self.assertEqual(len(kit.spare_maps(URL)), 1)
         self.assertIsNotNone(kit.capture_script(URL))
-        self.assertEqual(kit.options(URL).page, self.server.pages[handle_of(URL)]["page_id"])
+        self.assertEqual(kit.page(URL).id, self.server.pages[handle_of(URL)]["page_id"])
 
 
 class KT02CacheFolder(Case):
@@ -112,8 +113,9 @@ class KT02CacheFolder(Case):
         current = self.server.put(URL, body=map_v1())
         self.kit().maps(group="default")
         self.server.clear()
-        other = self.kit()                                    # never called maps()
+        other = self.kit()                                    # another process: loads from the folder, asks nothing
         other._wire._transport = boom
+        other.maps(group="default")
         self.assertEqual(other.read(html_v1(), URL).map_id, current["meta"]["id"])
 
     def test_KT02_nothing_cached(self) -> None:
@@ -128,6 +130,8 @@ class KT02CacheFolder(Case):
         self.kit().maps(group="grp_a")
         self.server.clear()
         other = self.kit()
+        other._wire._transport = boom
+        other.maps(group="grp_a")
         self.assertEqual(other.read(html_v1(), URL).verdict, "ok", "grp_a from the folder")
         page = other.read(html_v1(), CITY)
         self.assertEqual((page.verdict, [e.kind for e in page.events]), ("no_map", []), "grp_b has no line")
@@ -443,9 +447,9 @@ class KT11Concurrency(Case):
         self.assertEqual(self.paths(), [])
 
 
-def _read_there(kit: Olssigo, html: str, url: str):
+def _read_there(page: Page, html: str, url: str):
     """Run in a worker process."""
-    return kit.read(html, url)
+    return page.read(html, url=url)
 
 
 class KT12Processes(Case):
@@ -454,25 +458,23 @@ class KT12Processes(Case):
         current = self.server.put(URL, body=map_v1())
         for cache in ({"cache": self.folder}, {"cache": MemoryCache()}):
             with self.subTest(cache=type(cache.get("cache")).__name__):
-                kit = Olssigo(KEY, base_url=self.server.url, **cache)
-                kit.maps(group="default")
+                pages = Connection(KEY, base_url=self.server.url, **cache).group("default")
                 self.server.clear()
                 with concurrent.futures.ProcessPoolExecutor(max_workers=2) as pool:
-                    pages = list(pool.map(_read_there, [kit] * 4, [html_v1()] * 4, [URL] * 4))
-                self.assertEqual({(p.verdict, p.map_id) for p in pages}, {("ok", current["meta"]["id"])})
+                    got = list(pool.map(_read_there, [pages[0]] * 4, [html_v1()] * 4, [URL] * 4))
+                self.assertEqual({(r.verdict, r.map_id) for r in got}, {("ok", current["meta"]["id"])})
                 self.assertEqual(self.paths(), [], "a worker asked the server")
 
     def test_KT12_the_results_pass_too(self) -> None:
         self.server.put(URL, body=map_v1(), alias="Notices")
-        kit = Olssigo(KEY, base_url=self.server.url, cache=self.folder)
-        lines = kit.maps(group="default")
-        page = kit.read(html_v1(), URL)
-        for value in (page, lines, lines[0]):
-            with self.subTest(type(value).__name__):
-                back = pickle.loads(pickle.dumps(value))
-                self.assertEqual(back.to_dict() if hasattr(back, "to_dict") else [m.to_dict() for m in back],
-                                 value.to_dict() if hasattr(value, "to_dict") else [m.to_dict() for m in value])
-        self.assertEqual(pickle.loads(pickle.dumps(lines[0])).options.page, lines[0].options.page)
+        pages = Connection(KEY, base_url=self.server.url, cache=self.folder).group("default")
+        reading = pages[0].read(html_v1(), url=URL)
+        self.assertEqual(pickle.loads(pickle.dumps(reading)).to_dict(), reading.to_dict())
+        back = pickle.loads(pickle.dumps(pages))
+        self.assertEqual([(p.id, p.name, p.map_id) for p in back], [(p.id, p.name, p.map_id) for p in pages])
+        self.server.clear()
+        self.assertEqual(back[0].read(html_v1(), url=URL).verdict, "ok")
+        self.assertEqual(self.paths(), [])
 
     def test_KT12_a_transport_that_cannot_be_pickled(self) -> None:
         kit = Olssigo(KEY, base_url=self.server.url, transport=lambda *a: (200, {}, b"{}"))
@@ -494,7 +496,9 @@ class KT13AdoptRevert(Case):
         self.server.clear()
         page = kit.read(html_v2(), URL)
         self.assertEqual((page.verdict, page.map_id), ("ok", adopted.map_id))
-        self.assertEqual(self.kit().read(html_v2(), URL).map_id, adopted.map_id, "another process, the same folder")
+        other = self.kit()
+        other.maps(group="default")
+        self.assertEqual(other.read(html_v2(), URL).map_id, adopted.map_id, "another process, the same folder")
         kit.revert(URL)
         self.assertNotIn("/v1/sdk/sync", self.paths(), "no maps() in between")
         self.assertEqual(kit.read(html_v1(), URL).map_id, human["meta"]["id"])

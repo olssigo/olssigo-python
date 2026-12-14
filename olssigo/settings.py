@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import re
 
-from olssigo.constants import AutoReplace, LogLevel
 
 # ── Verdict ──────────────────────────────────────────────────────────────────────────────────────────────────────
 #: Verdict thresholds (shared rule table); other values may disagree with the browser extension on the same page.
@@ -28,13 +27,12 @@ MAP_VERSION_MAX = 4
 #: Share of a link column's rows with no real address (`#`, `javascript:…`) above which it is reported.
 LINKS_NOT_ADDRESSES_SHARE = 0.5
 
-#: Verdicts a read raises as exceptions by default: none, a broken page is a verdict.
-RAISE_ON: tuple = ()
-#: On `stale`, read the same HTML with the page's spare maps.
+#: On `stale`, read the same HTML with the page's spare maps (`Rules(spares=…)`).
 SPARES = True
-#: Read the map's pagers (`page.next_page` · `lists[].pagination` · "pager gone"); False reads without them.
+#: Read the map's pagers (`reading.next_page` · `lists[].pagination` · "pager gone") — `Rules(pagination=…)`.
 PAGINATION = True
-#: Give the list headers in the result (`_list_title` columns · `boxes[].headers` · a list name from a header).
+#: Give the list headers in the result (`_list_title` columns · `boxes[].headers` · a list name from a header) —
+#: `Rules(list_headers=…)`.
 LIST_HEADERS = True
 
 # ── Talking to the server ────────────────────────────────────────────────────────────────────────────────────────
@@ -59,17 +57,18 @@ RATE_LIMIT_RETRIES = 4
 RATE_LIMIT_BACKOFF_SECONDS = 2.0
 #: Longest `Retry-After` in seconds the client sleeps through; a longer one fails at once.
 RETRY_AFTER_MAX_SECONDS = 120.0
-#: Seconds before `maps()` asks the server for changes again, when the server does not say (`sync_after_seconds`).
+#: Seconds before loading (`group()` · `pages()` · `refresh()`) asks the server for changes again, when the server
+#: does not say (`sync_after_seconds`).
 #: Kept in the cache folder, so every process sharing it waits the same.
 SYNC_INTERVAL_SECONDS = 300.0
 #: Share of the wait before the next sync (the server's or the one above) added or taken away at random (0.1 → 0.9 to
 #: 1.1 times), so clients that synced at the same moment do not stay in step.
 SYNC_JITTER = 0.1
-#: Number of map files downloaded at once from which `maps()` logs an info line.
+#: Number of map files downloaded at once from which loading logs an info line.
 MAPS_DOWNLOAD_LOG_MIN = 10
 #: Map cache folder when `cache=` is not given; safe to delete.
 CACHE_DIR = "~/.olssigo"
-#: Seconds a map file no page points at any more stays in the cache before `maps()` deletes it (another process
+#: Seconds a map file no page points at any more stays in the cache before loading deletes it (another process
 #: sharing the folder may have just written it).
 CACHE_KEEP_SECONDS = 86400.0
 #: Retries of a GET (and of the map download, a read sent as a POST) that got no answer or a 5xx; requests that change
@@ -83,38 +82,34 @@ SERVER_RETRY_SECONDS = 1.0
 RETRY_JITTER = 0.5
 #: Log level of each event kind.
 EVENT_LEVELS = {
-    "rescan_failed": "error",
-    # map_replaced warns: a rebuilt map may change list keys that your storage code depends on
-    **{kind: "warning" for kind in ("stale", "blocked", "gone", "unavailable", "moved", "needs_browser", "degraded",
-                                     "cached_maps", "rescan_rejected", "rescan_skipped", "rescan_unchecked",
-                                     "viewport_mismatch", "link_not_address", "other_page", "map_replaced",
-                                     "map_not_loaded", "throttled", "map_too_new", "rescan_left_out")},
-    **{kind: "info" for kind in ("spare_used", "map_refreshed", "rescan_submitted", "rescan_resumed", "rescan_ready",
+    "rebuild_failed": "error",
+    # map_adopted warns: a rebuilt map may change list keys that your storage code depends on
+    **{kind: "warning" for kind in ("cached_maps", "rebuild_rejected", "rebuild_skipped", "rebuild_unchecked",
+                                     "viewport_mismatch", "link_not_address", "other_page", "map_adopted",
+                                     "map_not_loaded", "throttled", "map_too_new", "rebuild_left_out")},
+    **{kind: "info" for kind in ("spare_used", "map_refreshed", "rebuild_submitted", "rebuild_resumed", "rebuild_ready",
                                   "map_reverted", "read_without", "vendor_seen")},
 }
 
 # ── Rebuilding a map ──────────────────────────────────────────────────────────────────────────────────────────
-#: Seconds `rebuild` leaves between two rebuilds of one page by default (`Olssigo(rebuild_every=…)`): a day. Counted
-#: from the page's `last_rebuild`, which the server gives every machine, so it holds across machines and processes.
+#: Seconds between two rebuilds of one page by default (`RebuildRules(every=…)`): a day. Counted from the page's
+#: `last_rebuild`, which the server gives every machine, so it holds across machines and processes.
 REBUILD_EVERY_SECONDS = 24 * 60 * 60
-#: Seconds before `rebuild` tries again units a rebuild could not fix (`unrepaired_at` —
-#: `Olssigo(retry_unrepaired_every=…)`): thirty days. Within it a page whose only units that do not read are such units
-#: is `skipped` (`already_tried`).
-RETRY_UNREPAIRED_EVERY_SECONDS = 30 * 24 * 60 * 60
-#: Seconds `rebuild` waits for the server by default; 0 asks once and may return `pending`.
-RESCAN_WAIT_SECONDS = 0.0
+#: Seconds before a rebuild sends again units a rebuild could not fix (`unfixed_since` —
+#: `RebuildRules(retry_unfixed_every=…)`): thirty days. Within it a page whose only broken units are such units is
+#: `skipped` (`already_tried`).
+RETRY_UNFIXED_EVERY_SECONDS = 30 * 24 * 60 * 60
+#: Seconds `rebuild()` waits for the server by default (`RebuildRules(wait_seconds=…)`); 0 asks once and may
+#: return `pending`.
+REBUILD_WAIT_SECONDS = 0.0
 #: Seconds between two polls while `rebuild` waits.
-RESCAN_POLL_SECONDS = 3.0
+REBUILD_POLL_SECONDS = 3.0
 #: A capture taken this many window heights or more down the page (an infinite list grown by scrolling) sends no
 #: rendered page size with a rebuild (same as the browser extension).
 SCROLLED_FAR_SCREENS = 2
 #: Captured screens kept in one client for rebuilds not finished yet (`ready` · `pending`); past it the oldest go —
-#: those rebuilds go on with `rebuild_result(ticket, captured=…)`.
-RESCAN_SCREENS_MAX = 20
-#: What to do with a rebuilt map that passed the check (`olssigo.AutoReplace`).
-AUTO_REPLACE = AutoReplace.NEVER
-#: Lowest level the SDK writes to the `olssigo` logger.
-LOG_LEVEL = LogLevel.WARNING
+#: the next `rebuild()` of such a page captures the screen again.
+REBUILD_SCREENS_MAX = 20
 #: Node limit of the capture script when the server does not report the model's own limit.
 CAPTURE_NODE_LIMIT = 90000
 #: Limit on hidden nodes the capture script collects (same as the browser extension).

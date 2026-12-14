@@ -10,7 +10,8 @@ import json
 import time
 import unittest
 
-from support import sample_map
+from olssigo.results import reading_of
+from support import sample_map, texts
 
 from olssigo import errors
 from olssigo.reader import read
@@ -52,7 +53,7 @@ class Reading(unittest.TestCase):
         warn = Collect()
         res = read(board_html(), board_map(), URL, on_event=warn)
         self.assertEqual(res.format, "olssigo.read/1")
-        self.assertEqual(res.page.verdict, "ok", res.lists[0].reasons)
+        self.assertEqual(res.page.verdict, "ok", texts(res.lists[0].problems))
         self.assertTrue(res.page.same_page)
         self.assertEqual(warn.kinds(), [])
         lst = res.lists[0]
@@ -82,48 +83,42 @@ class Reading(unittest.TestCase):
         res = read(html, m, URL, headers={"Content-Type": "text/html; charset=euc-kr"})
         self.assertEqual(res.lists[0].name, "\uacf5\uc9c0")
 
-    def test_stale_raises_with_the_result(self) -> None:
+    def test_stale_is_a_verdict(self) -> None:
         html = "<!doctype html><html><body><p>moved</p></body></html>"
-        with self.assertRaises(errors.MapStale) as caught:
-            read(html, board_map(), URL)
-        self.assertIn("job_7f3a.list_0", caught.exception.units)
-        self.assertEqual(caught.exception.result.page.verdict, "stale")
-        res = read(html, board_map(), URL, check=False)
+        res = read(html, board_map(), URL)
         self.assertEqual(res.page.verdict, "stale")
-        self.assertIn("no lists matched", res.lists[0].reasons)
+        self.assertIn("no lists matched", texts(res.lists[0].problems))
 
     def test_blocked(self) -> None:
-        with self.assertRaises(errors.PageBlocked) as caught:
-            read("<html><body>Too many requests</body></html>", board_map(), URL, status=429,
-                 headers={"Retry-After": "30"})
-        self.assertEqual(caught.exception.reason, "http 429")
-        self.assertEqual(caught.exception.retry_after, 30.0)
+        got = reading_of(read("<html><body>Too many requests</body></html>", board_map(), URL, status=429,
+                              headers={"Retry-After": "30"}), status=429, headers={"Retry-After": "30"})
+        self.assertEqual((got.verdict, got.retry_after), ("blocked", 30.0))
+        self.assertIn("http 429", texts(got.problems))
 
     def test_needs_browser(self) -> None:
         m = board_map(in_raw_html=False)
-        with self.assertRaises(errors.NeedsBrowser):
-            read(board_html(), m, URL)
+        self.assertTrue(read(board_html(), m, URL).page.needs_browser)
+        self.assertEqual(reading_of(read(board_html(), m, URL)).verdict, "needs_browser")
+        self.assertTrue(reading_of(read(board_html(), m, URL)).try_browser)
         self.assertEqual(read(board_html(), m, URL, rendered=True).page.verdict, "ok")
         unknown = board_map(in_raw_html=None)
-        with self.assertRaises(errors.NeedsBrowser):
-            read("<html><body></body></html>", unknown, URL)
+        self.assertTrue(read("<html><body></body></html>", unknown, URL).page.needs_browser)
         # the scan saw records in the plain HTML, and now the list's box is empty and a script fills it
         was_html = board_map(in_raw_html=True)
         shell = board_html(rows=0, extra='<script src="/app.js"></script>')
         seen = Collect()
-        with self.assertRaises(errors.NeedsBrowser):
-            read(shell, was_html, URL, on_event=seen)
-        self.assertEqual(seen.kinds(), ["needs_browser"], "no stale alarm before the browser read")
-        self.assertEqual(read(shell, was_html, URL, rendered=True, check=False).page.verdict, "stale",
+        self.assertTrue(read(shell, was_html, URL, on_event=seen).page.needs_browser)
+        self.assertEqual(seen.kinds(), [], "no stale alarm before the browser read — and a verdict is no event")
+        self.assertEqual(read(shell, was_html, URL, rendered=True).page.verdict, "stale",
                          "a browser read that still finds nothing is stale")
-        self.assertEqual(read(board_html(rows=0), was_html, URL, check=False).page.needs_browser, False,
+        self.assertEqual(read(board_html(rows=0), was_html, URL).page.needs_browser, False,
                          "an empty box with no script is not a script page")
 
     def test_unknown_map_version(self) -> None:
         m = board_map()
         m["meta"]["version"] = 99
         with self.assertRaises(errors.UnknownMapVersion):
-            read(board_html(), m, URL, check=False)
+            read(board_html(), m, URL)
 
     def test_other_page_and_vendor_seen(self) -> None:
         warn = Collect()
@@ -135,17 +130,16 @@ class Reading(unittest.TestCase):
         self.assertEqual(warn.kinds(), ["other_page", "vendor_seen"])
 
     def test_page_two_does_not_compare_counts(self) -> None:
-        res = read(board_html(rows=1), board_map(), URL + "?p=3", page_no=3, check=False)
-        self.assertEqual(res.page.verdict, "ok", res.lists[0].reasons)
-        first = read(board_html(rows=1), board_map(), URL, check=False)
+        res = read(board_html(rows=1), board_map(), URL + "?p=3", page_no=3)
+        self.assertEqual(res.page.verdict, "ok", texts(res.lists[0].problems))
+        first = read(board_html(rows=1), board_map(), URL)
         self.assertEqual(first.page.verdict, "degraded")
-        self.assertIn("records 3 -> 1", first.lists[0].reasons)
+        self.assertIn("records 3 -> 1", texts(first.lists[0].problems))
 
-    def test_degraded_warns(self) -> None:
+    def test_degraded_is_no_event(self) -> None:
         warn = Collect()
-        read(board_html(rows=1), board_map(), URL, on_event=warn)
-        self.assertEqual(warn.kinds(), ["degraded"])
-        self.assertEqual(warn.got[0].unit, "job_7f3a.list_0")
+        res = read(board_html(rows=1), board_map(), URL, on_event=warn)
+        self.assertEqual((res.page.verdict, warn.kinds()), ("degraded", []), "the verdict says it — no event")
 
     def test_links_not_addresses(self) -> None:
         m = board_map()
@@ -159,9 +153,13 @@ class Reading(unittest.TestCase):
         self.assertIn("link_not_address", warn.kinds())
 
     def test_logging_without_a_handler(self) -> None:
-        with self.assertLogs("olssigo", level="WARNING") as logs:
-            read(board_html(rows=1), board_map(), URL)
-        self.assertIn("degraded", logs.output[0])
+        m = board_map()
+        m["extract"]["lists"][0]["sets"][0]["fields"].append(
+            {"key": "link", "selector": "a.v", "type": "URL", "attr": "href", "is_hidden": False})
+        html = board_html().replace("<span>", '<a class="v" href="javascript:view(1)">v</a><span>')
+        with self.assertLogs("olssigo", level="INFO") as logs:
+            read(html, m, URL)
+        self.assertIn("link_not_address", logs.output[0])
 
 
 class Speed(unittest.TestCase):
@@ -190,9 +188,9 @@ class Speed(unittest.TestCase):
                                                     "record_selector": "li.item",
                                                     "fields": fields, "headings": [], "actions": []}]}
                                          for n in range(3)], "records": []}}
-        read(html, the_map, "https://shop.test/list", check=False)            # warm the selector cache
+        read(html, the_map, "https://shop.test/list")            # warm the selector cache
         start = time.perf_counter()
-        res = read(html, the_map, "https://shop.test/list", check=False)
+        res = read(html, the_map, "https://shop.test/list")
         took = (time.perf_counter() - start) * 1000
         self.assertEqual(sum(len(b.rows) for ln in res.lists for b in ln.boxes), 600)
         if took > 100:

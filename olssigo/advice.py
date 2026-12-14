@@ -1,6 +1,7 @@
-"""What to try next after a read (`page.advice`): a list of `Advice`, cheapest first, each with the evidence it rests on
+"""What to try next after a read — internal: a list of `Advice`, cheapest first, each with the evidence it rests on
 (`why`) and the values to try it with (`data`). Advice is a guess and the verdict stays as it is; the SDK tries nothing
-itself — your code fetches. It never suggests a way around a block.
+itself — your code fetches. It never suggests a way around a block. A reading shows it as `try_browser` ·
+`retry_after` · `should_rebuild`.
 
 The rules are one shared table, checked case by case in the tests; `advise` is that table as one pure function.
 """

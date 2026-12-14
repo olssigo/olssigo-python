@@ -1,0 +1,70 @@
+# Changelog
+
+## 0.5.0
+
+The SDK is four parts now, each with one job: the connection (`Olssigo`), your rules (`Rules`), the pages
+(`olssigo.group()` → `PageSet` of `Page`) and what a read gave (`page.read()` → `Reading`). Rebuilding is off until
+your rules turn it on, and runs only when you call it. Code written for 0.4 fails with a message that names the new
+place: an old argument is a `TypeError`, an old method an `AttributeError`, an old name an `ImportError`.
+
+### New
+
+- `Rules` — how a group is read, given to `olssigo.group(id, rules=…)` or `olssigo.pages([…], rules=…)`.
+- `Rules(core=…)` — the field keys and areas (`Area`) that matter. Only those make a unit `degraded` or `stale`; the
+  rest is given apart in `reading.outside_core`. Problems with the records and the response always count.
+- `Rules(fields=FieldRules(small_images=…, constant_fields=…, action_fields=…, hidden_fields=…, on=…, off=…))` —
+  turn fields on and off for your reads, by the extension's rules (`SmallImages` is the value of `small_images`) or by
+  key. `page.scan` shows what is off and why
+  (`off_by`).
+- `Problem` — each problem as a value: `kind` (`ProblemKind`), `area`, `field`, `before`, `now`, `unit`, `text`.
+- `RebuildRules(when=, adopt=, every=, retry_unfixed_every=, wait_seconds=)` and `reading.should_rebuild` ·
+  `reading.rebuild_skip` — whether a rebuild would go, asked before anything is captured or sent.
+- `RebuildResult.reading` (the captured page read with the page's map after the call) and `charged`.
+- A unit a rebuild could not fix is left out of the page's verdict (`reading.unfixed`).
+- `page.read()` takes a requests · httpx · Scrapy response, a Playwright sync page or a Selenium driver as it is.
+- The SDK no longer drives a browser: `reading.rebuild(captured)` takes what `page.capture_script()` returned, run by
+  your code in any browser (`tab.evaluate(page.capture_script())`). The script leaves nothing behind in the page and
+  does not resize it (`viewport_mismatch` says when the size differs).
+- `pages.find(url)` gives every page an address is; `Page.from_map(map)` reads with a map file and no server.
+
+### Moved and renamed
+
+| 0.4 | 0.5 |
+|---|---|
+| `Olssigo(spares=, pagination=, list_headers=, thresholds=)` | `Rules(…)` |
+| `Olssigo(auto_replace=, wait=, rebuild_every=, retry_unrepaired_every=)` | `Rules(rebuild=RebuildRules(adopt=, wait_seconds=, every=, retry_unfixed_every=))` |
+| `Olssigo(pages=[PageOptions(…)])` | one `Rules` per group; another address: fetch it and pass it to `page.read()`; some units: `page.read(units=…)` |
+| `olssigo.maps(group=…)` · `maps(page_ids=…)` → `MapList` of `MapLine` | `olssigo.group(…)` · `olssigo.pages([…])` → `PageSet` of `Page` |
+| `maps()` again, for what changed | `pages.refresh()` |
+| `olssigo.read(html, url)` finding the map by the address · `page.candidates` | `pages.find(url)` |
+| `olssigo.read(html, map=m)` → `Page` | `page.read(html)` → `Reading` |
+| `olssigo.read(html, map=dict)` | `Page.from_map(dict).read(html)` |
+| `olssigo.fetch_plan(m)` · `FetchPlan.mode` · `FetchMode` | `page.hints` · `FetchHints.browser` (`True` · `False` · `None`) |
+| `olssigo.schema(m)` · `Schema` · `SchemaUnit` | `page.scan` · `ScanFacts` · `ScanUnit` |
+| `olssigo.map(m)` | `page.map` |
+| `m.alias` · `m.page_id` | `page.name` · `page.id` |
+| `page.ok` | `reading.usable` |
+| `page.records(list_key=, all_units=)` · `UnitResult` · `unit.list_key` | `reading.rows(unit=, include_broken=)` · `UnitReading` · `unit.key` (the rows' `list_key` column stays) |
+| `page.reasons` · `page.reason_kinds` · `ReasonKind` | `reading.problems` (`Problem`) · `ProblemKind` |
+| `page.advice` · `Advice` · `AdviceKind` | `reading.try_browser` · `reading.retry_after` · `reading.should_rebuild` |
+| `olssigo.rebuild(tab, map=m, …)` | `reading.rebuild(tab.evaluate(page.capture_script()), units=, force=)` |
+| `olssigo.adopt(result)` · `olssigo.revert(m)` · `olssigo.capture_script(m)` | `result.adopt()` · `page.revert()` · `page.capture_script()` |
+| `AutoReplace.NEVER` · `ALWAYS` · `SAME_KEYS` | `Adopt.NEVER` · `ALWAYS` · `IF_CORE_KEPT` (the core field keys — no core: every field key) |
+| `RebuildStatus.REPLACED` | `RebuildStatus.ADOPTED` |
+| `RebuildReason.RESCANS_OFF` · `KEYS_CHANGED` | `SERVER_OFF` · `CORE_LOST` (new: `OFF` · `OFFLINE`) |
+| `RebuildUnit.REPAIRED` · `UNREPAIRED` · `LeftOutReason.KEYS_LOST` | `FIXED` · `UNFIXED` · `CORE_LOST` |
+| `unit.unrepaired_at` | `unit.unfixed_since` |
+| events `rescan_*` · `map_replaced` | `rebuild_*` · `map_adopted` |
+| `Olssigo(log_level=…)` · `LogLevel` | your logging: `logging.getLogger("olssigo").setLevel(…)` — the SDK adds no handler |
+
+### Gone
+
+- `raise_on` and the read exceptions (`MapStale`, `NeedsBrowser`, `PageBlocked`, `PageGone`, `PageUnavailable`,
+  `PageMoved`, `NoMap`, `ReadError`) — a verdict is never raised; check `reading.verdict`.
+- The verdict events (`degraded`, `stale`, `blocked`, `gone`, `unavailable`, `moved`, `needs_browser`) — the verdict
+  says it.
+- `page.verdict_for()` — choose the units before reading (`page.read(units=…)`); units a rebuild could not fix are
+  left out of the verdict already.
+- `page.signals` — `reading.units[].fields` and `records_now` · `records_scan` hold the same numbers.
+- `olssigo.spare_maps()`, `olssigo.options()`, `olssigo.rebuild_result()` and tickets — the next `reading.rebuild()`
+  takes up an open rebuild, on any machine.

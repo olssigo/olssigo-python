@@ -9,14 +9,14 @@ from __future__ import annotations
 import copy
 import unittest
 from typing import Any, Dict
-from unittest import mock
 
 from fake_server import KEY, FakeServer, no_sleep
 from gathered import gathered
-from olssigo import Olssigo, Verdict, errors
+from legacy import Kit as Olssigo
 from olssigo.engine import load
 from olssigo.reader import _evidence, read
 from test_read import URL, board_map
+from support import texts
 
 ROWS = 40
 
@@ -112,21 +112,21 @@ class PlainRead(unittest.TestCase):
         self.map = sized_map(raw=self.size, rendered=self.size)
 
     def test_a_limit_screen_is_blocked(self) -> None:
-        res = read(limit_screen(), self.map, URL, check=False)
+        res = read(limit_screen(), self.map, URL)
         self.assertEqual(res.page.verdict, "blocked")
-        self.assertEqual(res.lists[0].reasons[0], f"page elements {self.size} -> {elements(limit_screen())}")
-        self.assertIn("no records matched", res.lists[0].reasons, "the stale reasons ride along")
+        self.assertEqual(texts(res.lists[0].problems)[0], f"page elements {self.size} -> {elements(limit_screen())}")
+        self.assertIn("no records matched", texts(res.lists[0].problems), "the stale reasons ride along")
         self.assertFalse(res.page.needs_browser)
 
     def test_the_real_page_is_ok(self) -> None:
-        res = read(big_page(), self.map, URL, check=False)
-        self.assertEqual(res.page.verdict, "ok", res.lists[0].reasons)
+        res = read(big_page(), self.map, URL)
+        self.assertEqual(res.page.verdict, "ok", texts(res.lists[0].problems))
 
     def test_the_real_page_with_a_broken_unit_is_stale(self) -> None:
         """The page is the page (full size) — only the records' markup changed: a rescan, not a block."""
-        res = read(big_page(record_tag="p"), self.map, URL, check=False)
+        res = read(big_page(record_tag="p"), self.map, URL)
         self.assertEqual(res.page.verdict, "stale")
-        self.assertFalse(any(r.startswith("page elements") for r in res.lists[0].reasons))
+        self.assertFalse(any(r.startswith("page elements") for r in texts(res.lists[0].problems)))
 
 
 class SpaMap(unittest.TestCase):
@@ -137,24 +137,24 @@ class SpaMap(unittest.TestCase):
         self.map = sized_map(raw=self.shell, rendered=self.size, spa=True)
 
     def test_the_plain_shell_needs_a_browser(self) -> None:
-        res = read(spa_shell(), self.map, URL, check=False)
+        res = read(spa_shell(), self.map, URL)
         self.assertEqual(res.page.verdict, "stale", "compared with the raw shell, it did not shrink")
         self.assertTrue(res.page.needs_browser, "the reader's stale becomes needs_browser on the Page")
-        self.assertFalse(any(r.startswith("page elements") for r in res.lists[0].reasons))
+        self.assertFalse(any(r.startswith("page elements") for r in texts(res.lists[0].problems)))
 
     def test_the_rendered_page_is_ok(self) -> None:
-        res = read(big_page(), self.map, URL, rendered=True, check=False)
-        self.assertEqual(res.page.verdict, "ok", res.lists[0].reasons)
+        res = read(big_page(), self.map, URL, rendered=True)
+        self.assertEqual(res.page.verdict, "ok", texts(res.lists[0].problems))
 
     def test_a_rendered_limit_screen_is_blocked(self) -> None:
-        res = read(limit_screen(), self.map, URL, rendered=True, check=False)
+        res = read(limit_screen(), self.map, URL, rendered=True)
         self.assertEqual(res.page.verdict, "blocked")
-        self.assertEqual(res.lists[0].reasons[0], f"page elements {self.size} -> {elements(limit_screen())}")
+        self.assertEqual(texts(res.lists[0].problems)[0], f"page elements {self.size} -> {elements(limit_screen())}")
 
     def test_a_plain_limit_screen_is_not_blocked(self) -> None:
         """Without `rendered=True` the raw shell is the measure — a block screen of a script-drawn page is missed
         (no false `blocked`)."""
-        res = read(limit_screen(), self.map, URL, check=False)
+        res = read(limit_screen(), self.map, URL)
         self.assertEqual(res.page.verdict, "stale")
 
 
@@ -165,18 +165,18 @@ class MapWithoutSizes(unittest.TestCase):
         self.map = sized_map(spa=True)
 
     def test_a_rendered_limit_screen_is_blocked(self) -> None:
-        res = read(limit_screen(), self.map, URL, rendered=True, check=False)
+        res = read(limit_screen(), self.map, URL, rendered=True)
         self.assertEqual(res.page.verdict, "blocked")
-        self.assertEqual(res.lists[0].reasons[0], f"page elements {elements(limit_screen())} < records {ROWS}")
+        self.assertEqual(texts(res.lists[0].problems)[0], f"page elements {elements(limit_screen())} < records {ROWS}")
 
     def test_a_plain_spa_shell_needs_a_browser(self) -> None:
         """The scan counted the records on a rendered page; the plain shell is smaller and still the page."""
-        res = read(spa_shell(), self.map, URL, check=False)
+        res = read(spa_shell(), self.map, URL)
         self.assertEqual(res.page.verdict, "stale", "② rests on a plain read")
         self.assertTrue(res.page.needs_browser)
 
     def test_a_plain_limit_screen_is_stale(self) -> None:
-        res = read(limit_screen(), sized_map(), URL, check=False)
+        res = read(limit_screen(), sized_map(), URL)
         self.assertEqual(res.page.verdict, "stale", "② does not run on a plain read")
 
 
@@ -202,24 +202,11 @@ class ThroughTheKit(unittest.TestCase):
     def kinds(self) -> list:
         return [e.kind for e in self.events]
 
-    def test_a_limit_screen_raises_page_blocked(self) -> None:
-        with mock.patch.object(self.kit._maps, "spare_map", wraps=self.kit._maps.spare_map) as spares:
-            with self.assertRaises(errors.PageBlocked) as caught:
-                self.kit.read(limit_screen(), URL, raise_on=(Verdict.BLOCKED,))
-        page = caught.exception.result
-        self.assertEqual(page.verdict, "blocked")
-        self.assertTrue(any(r.startswith("page elements") for r in page.lists[0].reasons))
-        self.assertIn("blocked", self.kinds())
-        self.assertNotIn("needs_browser", self.kinds(), "no needs_browser event when blocked")
-        self.assertNotIn("stale", self.kinds())
-        spares.assert_not_called()
-        self.assertEqual(self.server.seen(), [])
-
     def test_a_plain_spa_shell_is_needs_browser_on_the_page(self) -> None:
         shell = sized_map(spa=True)
         page = self.kit.read(spa_shell(), URL, map=shell)
-        self.assertEqual(page.verdict, "needs_browser")
-        self.assertIn("needs_browser", self.kinds())
+        self.assertEqual((page.verdict, page.try_browser), ("needs_browser", True))
+        self.assertNotIn("needs_browser", self.kinds(), "a verdict is not an event")
 
     def test_the_real_page_reads_ok(self) -> None:
         res = self.kit.read(big_page(), URL)

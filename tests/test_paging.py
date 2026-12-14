@@ -21,10 +21,12 @@ from unittest import mock
 
 from fake_server import FakeServer, KEY, handle_of, later, past, no_sleep
 from gathered import gathered
-from olssigo import MemoryCache, Olssigo, PageOptions, PagerKind
+from olssigo import MemoryCache
+from legacy import Kit as Olssigo
 from olssigo.engine import box_hash
 from olssigo.measure import text_hash
 from world import URL, html_v1, html_v2, map_v1, map_v2
+from support import texts
 
 URL2 = "https://board.example/notice"
 HEADER_COLUMNS = ("_list_title", "_list_href", "_list_name")
@@ -46,25 +48,6 @@ class Case(unittest.TestCase):
         return self.server.pages[handle_of(url)]["page_id"]
 
 
-class PG01NoPagination(Case):
-
-    def test_PG01_three_ways(self) -> None:
-        self.server.put(URL, body=map_v1(), alias="Notices")
-        on = self.kit().read(html_v1(), URL)
-        self.assertEqual(on.next_page, "https://board.example/list?p=2")
-        self.assertIsNotNone(on.lists[0].pagination)
-        for name, kit, kw in (("constructor", self.kit(pagination=False), {}),
-                              ("PageOptions", self.kit(pages=[PageOptions("Notices", pagination=False)]), {}),
-                              ("read", self.kit(), {"pagination": False})):
-            with self.subTest(name):
-                off = kit.read(html_v1(), URL, **kw)
-                self.assertIsNone(off.next_page)
-                self.assertIsNone(off.lists[0].pagination)
-                self.assertIn("pagination", off.read_without)
-                self.assertIn("read_without", [e.kind for e in off.events])
-                self.assertEqual((off.verdict, off.records()), (on.verdict, on.records()))
-
-
 class PG02PagerGone(Case):
 
     def test_PG02_degraded_with_it_ok_without(self) -> None:
@@ -73,46 +56,9 @@ class PG02PagerGone(Case):
         page = html_v1(pager=False)                       # the scan saw pages up to 3; the pager is gone now
         on = kit.read(page, URL)
         self.assertEqual(on.verdict, "degraded")
-        self.assertIn("pager gone", on.reasons)
+        self.assertIn("pager gone", texts(on.problems))
         off = kit.read(page, URL, pagination=False)
-        self.assertEqual((off.verdict, off.reasons), ("ok", []))
-
-
-class PG03Order(Case):
-
-    def test_PG03_read_then_page_then_constructor(self) -> None:
-        self.server.put(URL, body=map_v1(), alias="Notices")
-        off_page = self.kit(pages=[PageOptions("Notices", pagination=False)])
-        self.assertIsNone(off_page.read(html_v1(), URL).next_page, "PageOptions over the constructor")
-        self.assertIsNotNone(off_page.read(html_v1(), URL, pagination=True).next_page, "the read over PageOptions")
-        self.assertIsNone(off_page.read(html_v1(), URL, pagination=None).next_page, "None defers")
-        on_page = self.kit(pagination=False, pages=[PageOptions("Notices", pagination=True)])
-        self.assertIsNotNone(on_page.read(html_v1(), URL).next_page)
-        self.assertIsNone(self.kit(pagination=False).read(html_v1(), URL).next_page)
-
-    def test_PG03_true_or_false_only(self) -> None:
-        for make in (lambda: Olssigo(KEY, pagination="no"), lambda: Olssigo(KEY, list_headers=1),
-                     lambda: PageOptions("Notices", pagination=0), lambda: PageOptions("Notices", list_headers="x")):
-            with self.assertRaises(TypeError):
-                make()
-        self.server.put(URL, body=map_v1())
-        kit = self.kit()
-        for kw in ({"pagination": 0}, {"list_headers": "off"}):
-            with self.subTest(kw), self.assertRaises(TypeError):
-                kit.read(html_v1(), URL, **kw)
-
-
-class PG04FetchPlan(Case):
-
-    def test_PG04_that_page_only(self) -> None:
-        self.server.put(URL, body=map_v1(), alias="Notices")
-        self.server.put(URL2, body=map_v1(), alias="Events")
-        kit = self.kit(pages=[PageOptions("Notices", pagination=False)])
-        off = kit.fetch_plan(URL)
-        self.assertEqual((off.pager, off.pages()), (None, []))
-        self.assertEqual(kit.schema(URL).units[0].pager, None)
-        self.assertEqual(kit.fetch_plan(URL2).pager, PagerKind.NUMBERED)
-        self.assertTrue(kit.fetch_plan(URL2).pages())
+        self.assertEqual((off.verdict, texts(off.problems)), ("ok", []))
 
 
 class PG05Spares(Case):
@@ -170,9 +116,9 @@ class PG07Headers(Case):
         kit = self.kit()
         on = kit.read(html_v1(), URL)
         self.assertEqual(on.lists[0].name, "Notice")
-        self.assertTrue(any(k.startswith(HEADER_COLUMNS) for k in on.records()[0]))
+        self.assertTrue(any(k.startswith(HEADER_COLUMNS) for k in on.rows()[0]))
         off = kit.read(html_v1(), URL, list_headers=False)
-        for row in off.records():
+        for row in off.rows():
             self.assertFalse([k for k in row if k.startswith(HEADER_COLUMNS)], row)
         self.assertEqual([b.headers for b in off.lists[0].boxes], [{}])
         self.assertIsNone(off.lists[0].name)
@@ -180,7 +126,7 @@ class PG07Headers(Case):
 
     def test_PG07_the_box_key_stays(self) -> None:
         self.server.put(URL, body=boards_map())
-        rows = self.kit(list_headers=False).read(boards_html(), URL).records()
+        rows = self.kit(list_headers=False).read(boards_html(), URL).rows()
         self.assertEqual({r["_list_key"] for r in rows}, {"Notice"})
         self.assertFalse([k for r in rows for k in r if k.startswith(HEADER_COLUMNS)])
 
@@ -191,13 +137,14 @@ class PG08SameVerdict(Case):
         self.server.put(URL, body=the_map)
         kit = self.kit()
         on, off = kit.read(html, URL), kit.read(html, URL, list_headers=False)
-        self.assertEqual((off.verdict, off.reasons, off.signals), (on.verdict, on.reasons, on.signals))
+        self.assertEqual((off.verdict, texts(off.problems), [u.fields for u in off.units]),
+                         (on.verdict, texts(on.problems), [u.fields for u in on.units]))
         kinds = lambda p: [(e.kind, e.unit) for e in p.events if e.kind != "read_without"]  # noqa: E731
         self.assertEqual(kinds(off), kinds(on))
-        self.assertEqual(len(off.records(all_units=True)), len(on.records(all_units=True)))
+        self.assertEqual(len(off.rows(include_broken=True)), len(on.rows(include_broken=True)))
         self.assertEqual([b.id for b in off.lists[0].boxes], [b.id for b in on.lists[0].boxes])
         strip = lambda rows: [{k: v for k, v in r.items() if not k.startswith(HEADER_COLUMNS)} for r in rows]  # noqa: E731
-        self.assertEqual(off.records(), strip(on.records()))
+        self.assertEqual(off.rows(), strip(on.rows()))
 
     def test_PG08_a_board(self) -> None:
         self.same(html_v1(), map_v1())

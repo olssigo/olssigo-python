@@ -107,7 +107,7 @@ class Hints(unittest.TestCase):
         self.assertEqual([r["grew_on_scroll"] for r in ready], [True, None], "a single record does not grow")
 
     def test_the_fetch_plan_names_the_lists_that_grew(self) -> None:
-        from olssigo.plan import fetch_plan_of
+        from olssigo.plan import fetch_hints_of as fetch_plan_of
         for value, want in ((True, ("job_7f3a.list_0",)), (False, ()), (None, ())):
             with self.subTest(value=value):
                 plan = fetch_plan_of(board(page__units={"set_0": {"grew_on_scroll": value}}), None)

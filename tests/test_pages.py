@@ -1,10 +1,9 @@
-"""Pages have keys and addresses are a field: an address finds one page's map, or `no_map` (with the
-candidates when several fit); a map given with `map=` reads any address.
+"""Pages have keys and addresses are a field: `pages.find(address)` gives the pages it is (none, one, several);
+a page reads any address.
 """
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import tempfile
@@ -13,8 +12,10 @@ from typing import Any, List
 
 from fake_server import FakeServer, KEY, no_sleep
 from gathered import gathered
-from olssigo import DiskCache, Olssigo
+from olssigo import DiskCache
+from legacy import Kit as Olssigo
 from world import captured, html_v1, html_v2, map_v1, map_v2
+from support import texts
 
 BOARD = "https://board.example/bbs/board.php"
 NOTICE = BOARD + "?code=notice"
@@ -47,36 +48,20 @@ class Case(unittest.TestCase):
 
 class PK10FindByAddress(Case):
 
-    def test_one_page_on_the_path_reads_any_query(self) -> None:
-        made = self.server.put(NOTICE, page_key=N_KEY, body=map_v1())
-        page = self.kit().read(html_v1(), BOARD + "?code=qna&page=2")
-        self.assertEqual((page.verdict, page.map_id, page.candidates), ("ok", made["meta"]["id"], []))
-        self.assertEqual(page.page_key, N_KEY)
-
     def test_the_board_that_fits(self) -> None:
         notice, free = self.two_boards()
         kit = self.kit()
         self.assertEqual(kit.read(html_v1(), NOTICE).map_id, notice["meta"]["id"])
         self.assertEqual(kit.read(html_v1(), FREE + "&page=2").map_id, free["meta"]["id"])
 
-    def test_none(self) -> None:
+    def test_find_gives_every_page_that_fits(self) -> None:
+        """Which page an address is, when two maps share its path, is the script's call — `find` names them all."""
         self.two_boards()
-        page = self.kit().read(html_v1(), "https://board.example/bbs/view.php?code=notice")
-        self.assertEqual((page.verdict, page.candidates), ("no_map", []))
-
-    def test_several_is_no_map_with_the_page_ids(self) -> None:
-        self.two_boards()
-        page = self.kit().read(html_v1(), BOARD + "?code=qna")
-        self.assertEqual(page.verdict, "no_map")
-        self.assertFalse(page.ok)
-        self.assertEqual(page.candidates, [self.page_id(F_KEY), self.page_id(N_KEY)], "most recent extraction first")
-        self.assertIn("several maps on this path — pass map=", page.reasons[0])
-        self.assertEqual(json.loads(page.to_json())["candidates"], page.candidates)
-
-    def test_several_is_not_read_with_the_final_address(self) -> None:
-        self.two_boards()
-        page = self.kit().read(html_v1(), BOARD + "?code=qna", final_url=NOTICE)
-        self.assertEqual(page.verdict, "no_map", "the address the script asked for decides — none is chosen")
+        pages = self.kit().olssigo.group("default")
+        self.assertEqual(sorted(p.id for p in pages.find(BOARD + "?code=qna")),
+                         sorted([self.page_id(N_KEY), self.page_id(F_KEY)]))
+        self.assertEqual([p.page_key for p in pages.find(NOTICE)], [N_KEY])
+        self.assertEqual(pages.find("https://nowhere.example/"), ())
 
     def test_map_line_reads_any_address(self) -> None:
         self.two_boards()
@@ -93,22 +78,6 @@ class PK10FindByAddress(Case):
         lines = {m.page_key: m for m in self.kit().maps(group="default")}
         self.assertEqual(lines[N_KEY].page_id, self.page_id(N_KEY))
         self.assertEqual(lines[N_KEY].url, NOTICE)
-
-    def test_hints_and_map_with_several(self) -> None:
-        self.two_boards()
-        kit = self.kit()
-        self.assertIsNone(kit.fetch_plan(BOARD + "?code=qna"))
-        with self.assertRaises(ValueError) as caught:                       # map(address) names them
-            kit.map(BOARD + "?code=qna")
-        self.assertIn(self.page_id(N_KEY), str(caught.exception))
-        self.assertIsNotNone(kit.fetch_plan(NOTICE))
-
-    def test_rebuild_with_several_is_skipped_with_the_candidates(self) -> None:
-        self.two_boards()
-        result = self.kit().rebuild(captured(html_v2(), url=BOARD + "?code=qna"))
-        self.assertEqual((result.status, result.reason), ("skipped", "no_map"))
-        (event,) = [e for e in self.events if e.kind == "rescan_skipped"]
-        self.assertEqual(event.data["candidates"], [self.page_id(F_KEY), self.page_id(N_KEY)])
 
     def test_a_cache_with_old_keys_is_read_again(self) -> None:
         """A cache with page keys made from addresses is dropped and the list read from the server again."""
@@ -138,7 +107,7 @@ class PK11Moved(Case):
         self.server.put(NOTICE, page_key=N_KEY, body=map_v1())
         page = self.kit().read(html_v1(), NOTICE, final_url=FREE, map=None)
         self.assertEqual(page.verdict, "moved")
-        self.assertEqual(page.reasons[0], "moved to board.example/bbs/board.php", "no query in the reason")
+        self.assertEqual(texts(page.problems)[0], "moved to board.example/bbs/board.php", "no query in the reason")
 
     def test_redirected_within_the_path_of_a_map_saved_without_query(self) -> None:
         self.server.put(BOARD, page_key=N_KEY, body=map_v1())

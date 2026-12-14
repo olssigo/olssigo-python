@@ -14,7 +14,8 @@ import urllib.request
 
 import olssigo
 from fake_server import FakeServer, KEY, no_sleep
-from olssigo import Olssigo, Thresholds, settings
+from olssigo import settings
+from legacy import Kit as Olssigo
 from world import URL, captured, html_v1, html_v2, map_v1, map_v2
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -83,7 +84,9 @@ class K21Cache(Case):
         self.assertTrue(any(current["meta"]["id"] in n for n in puts), "the map file went to the user's cache")
         self.assertTrue(any(n.startswith("accounts/") for n in puts), "so did the list state")
         self.server.clear()
-        page = Olssigo(KEY, base_url=self.server.url, cache=mine).read(html_v2(), URL)
+        second = Olssigo(KEY, base_url=self.server.url, cache=mine)
+        second.maps(group="default")
+        page = second.read(html_v2(), URL)
         self.assertEqual(page.map_role, "spare", "read with the list and files in the user's cache")
         self.assertEqual(self.server.seen(), [], "a second Olssigo reads the files from the user's cache")
 
@@ -116,41 +119,10 @@ class K22Transport(Case):
         self.server.rescan_builder = lambda body, current: map_v2()
         kit = Olssigo(KEY, base_url=self.server.url, transport=transport, auto_replace=True, timeout=7)
         kit.maps(group="default")
-        self.assertEqual(kit.rebuild(captured(html_v2())).status, "replaced")
+        self.assertEqual(kit.rebuild(captured(html_v2())).status, "adopted")
         self.assertEqual(len(calls), len(self.server.seen()), "nothing went around the transport")
         self.assertIn("POST", {m for m, _, _ in calls})
         self.assertEqual({t for _, _, t in calls}, {7})
-
-
-class K23Settings(Case):
-
-    def test_K23_constructor_arguments_set_the_defaults(self) -> None:
-        k = Olssigo(KEY, base_url=self.server.url, log_level="info", raise_on=("stale", "gone"), spares=False,
-                    thresholds=Thresholds(record_ratio_low=0.9), auto_replace="same_keys", wait=9)
-        self.assertEqual((k.log_level, k.raise_on, k.spares, k.thresholds, k.auto_replace, k.wait),
-                         ("info", ("stale", "gone"), False, Thresholds(record_ratio_low=0.9), "same_keys", 9.0))
-
-    def test_K23_without_arguments_the_settings_file(self) -> None:
-        k = Olssigo(KEY, base_url=self.server.url)
-        self.assertEqual((k.log_level, k.raise_on, k.spares, k.thresholds, k.auto_replace, k.wait),
-                         (settings.LOG_LEVEL, settings.RAISE_ON, settings.SPARES, None, settings.AUTO_REPLACE,
-                          settings.RESCAN_WAIT_SECONDS))
-
-    def test_K23_the_rest_stays_in_the_settings_file(self) -> None:
-        import inspect
-        params = set(inspect.signature(Olssigo).parameters)
-        self.assertEqual(params, {"api_key", "base_url", "cache", "transport", "timeout", "log_level",
-                                  "raise_on", "spares", "pagination", "list_headers", "thresholds", "auto_replace",
-                                  "wait", "rebuild_every", "retry_unrepaired_every", "pages"})
-
-    def test_K23_wrong_values_are_refused(self) -> None:
-        for kw in ({"auto_replace": "sometimes"}, {"auto_replace": 1}, {"wait": -1}, {"raise_on": ("ok",)},
-                   {"log_level": "loud"}, {"base_url": "ftp://x"}):
-            with self.subTest(kw), self.assertRaises(ValueError):
-                Olssigo(KEY, **kw)
-        kit = Olssigo(KEY, base_url=self.server.url)
-        with self.assertRaises(ValueError):
-            kit.rebuild(captured(html_v2()), auto_replace="sometimes")
 
 
 class K27PlainHttp(Case):
@@ -173,9 +145,11 @@ class K27PlainHttp(Case):
             with self.subTest(url), self.assertNoLogs("olssigo", "INFO"):
                 Olssigo(KEY, base_url=url)
 
-    def test_K27_log_level_off_is_quiet(self) -> None:
-        with self.assertNoLogs("olssigo", "INFO"):
-            Olssigo(KEY, base_url="http://example.com", log_level="off")
+    def test_K27_log_level_is_the_apps_logging(self) -> None:
+        with self.assertRaisesRegex(TypeError, r"logging\.getLogger"):
+            olssigo.Olssigo(KEY, base_url="https://example.com", log_level="off")
+        with self.assertRaisesRegex(ImportError, r"logging\.getLogger"):
+            from olssigo import LogLevel  # noqa: F401
 
 
 class K24Threads(Case):
@@ -230,9 +204,8 @@ class K25Processes(Case):
                   "settings.BODY_FETCH_INTERVAL_SECONDS = 0\n"
                   "settings.SYNC_INTERVAL_SECONDS = 0\n"
                   "for _ in range(5):\n"
-                  "    kit = Olssigo(%r, base_url=%r, cache=%r)\n"
-                  "    for line in kit.maps(group='default'):\n"
-                  "        kit.read('<html></html>', line.url)\n") % (PROJECT, KEY, self.server.url, folder)
+                  "    for page in Olssigo(%r, base_url=%r, cache=%r).group('default'):\n"
+                  "        page.read('<html></html>')\n") % (PROJECT, KEY, self.server.url, folder)
         procs = [subprocess.Popen([sys.executable, "-c", script], stderr=subprocess.PIPE) for _ in range(2)]
         for n in range(30, 40):
             self.server.put(f"https://board.example/list?bbsNo={n}", body=map_v1())

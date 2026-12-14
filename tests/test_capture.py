@@ -1,5 +1,5 @@
-"""`olssigo/capture.js`, the script a rebuild runs in the user's browser: it is in the package, carries no
-comments, and sets and returns what a rebuild needs."""
+"""`olssigo/capture.js`, the script the user's code runs in its own browser for a rebuild: it is in the package,
+carries no comments, leaves nothing behind in the page, and returns what a rebuild needs."""
 
 from __future__ import annotations
 
@@ -33,15 +33,26 @@ class K27Copy(unittest.TestCase):
 
     def test_K27_it_returns_what_rescan_needs(self) -> None:
         body = text()
-        for name in ("__OLSSIGO_MAX_NODES__", "__OLSSIGO_SETTLE__", "outerHTML", "navigator.languages"):
+        for name in ("__o.max_nodes", "__g.SETTLE", "outerHTML", "navigator.languages"):
             self.assertIn(name, body)
+
+    def test_K27_it_leaves_nothing_in_the_page(self) -> None:
+        """No globals on the page's window; the listeners it adds are taken off and its observer stopped at the end,
+        however the script ends."""
+        body = text()
+        self.assertNotRegex(body, r"window\.__\w+\s*=", "a global set on the page's window")
+        self.assertEqual(body.count("__OLSSIGO_"), 1, "only the options' place, filled in before the script runs")
+        self.assertEqual(body.count("window.addEventListener("), 1, "one place adds listeners — and keeps them")
+        tail = body[body.rindex("} finally {"):]
+        self.assertIn("__g.SETTLE.stop()", tail)
+        self.assertIn("window.removeEventListener(type, listener)", tail)
 
     def test_K27_the_raw_page_comes_back_as_its_structure(self) -> None:
         """Version 2: the page fetched again without cookies is read the way the extension reads it
         — its structure, not its text — and the next-page links come along."""
         body = text()
         self.assertIn("version: 2", body)
-        self.assertIn("__OLSSIGO_RAW_SKELETON__.readRaw(new Uint8Array(await __res.arrayBuffer())", body)
+        self.assertIn("__g.RAW_SKELETON.readRaw(new Uint8Array(await __res.arrayBuffer())", body)
         self.assertNotIn("await __res.text()", body, "the raw page's text is read")
         self.assertIn("rel_next:", body)
 

@@ -11,7 +11,7 @@ import unittest
 
 from fake_server import FakeServer, KEY, no_sleep
 from gathered import gathered
-from olssigo import Olssigo
+from legacy import Kit as Olssigo
 from world import URL, bare, captured, copy_of, html_v2, map_v1, map_v2
 
 #: A structure as the capture script reads it — tags, classes, positions, no text.
@@ -48,7 +48,7 @@ class Case(unittest.TestCase):
         self.server.rescan_builder = None
         result = self.kit(auto_replace=True).rebuild(capture)
         self.assertEqual(result.status, "pending")
-        self.server.finish_rescan(result.ticket["id"], self.candidate)
+        self.server.finish_rescan(result.id, self.candidate)
         return json.loads(json.dumps(result.ticket))
 
     def adopt_body(self) -> dict:
@@ -117,7 +117,7 @@ class K29TheMaterialLeaves(Case):
 
     def test_K29_the_adopt_carries_only_the_hash(self) -> None:
         kit = self.kit(auto_replace=True)
-        self.assertEqual(kit.rebuild(captured(html_v2(), raw=raw())).status, "replaced")
+        self.assertEqual(kit.rebuild(captured(html_v2(), raw=raw())).status, "adopted")
         body = self.adopt_body()
         self.assertEqual(set(body), {"candidate_hash"})
         self.assertNotIn("measurements", body)
@@ -125,7 +125,7 @@ class K29TheMaterialLeaves(Case):
     def test_K29_the_adopted_map_is_the_servers_candidate(self) -> None:
         kit = self.kit(auto_replace=True)
         result = kit.rebuild(captured(html_v2(), raw=raw()))
-        self.assertEqual((result.status, result.measured), ("replaced", map_v2()["meta"]["measured"]))
+        self.assertEqual(result.status, "adopted")
         adopted = self.stored(kit)
         self.assertEqual(adopted["meta"]["baseline"], self.candidate["meta"]["baseline"])
         self.assertEqual(adopted["page"]["units"], self.candidate["page"]["units"])
@@ -135,44 +135,8 @@ class K29TheMaterialLeaves(Case):
         self.candidate = bare(map_v2())
         kit = self.kit(auto_replace=True)
         result = kit.rebuild(captured(html_v2()))
-        self.assertEqual((result.status, result.measured), ("replaced", "none"))
+        self.assertEqual(result.status, "adopted")
         self.assertEqual(self.stored(kit)["meta"]["measured"], "none")
-
-
-class K30NoCapturedPage(Case):
-
-    def test_K30_the_captured_page_given_again_checks_it(self) -> None:
-        capture = captured(html_v2(), raw=raw())
-        ticket = self.submitted(capture)
-        result = self.kit(auto_replace=True).rebuild_result(ticket, captured=capture)
-        self.assertEqual(result.status, "replaced")
-        self.assertTrue(result.checked, "the captured page is the screen to check on")
-        self.assertEqual(set(self.adopt_body()), {"candidate_hash"})
-        self.assertNotIn("rescan_unchecked", self.kinds())
-
-    def test_K30_without_the_captured_page_it_stays_ready_unchecked(self) -> None:
-        """Without the captured page nothing is checked: `ready` with `rescan_unchecked`; adopted by hand as it is."""
-        ticket = self.submitted(captured(html_v2(), raw=raw()))
-        second = self.kit(auto_replace=True)
-        result = second.rebuild_result(ticket)
-        self.assertEqual(result.status, "ready")
-        self.assertFalse(result.checked)
-        e = [x for x in self.events if x.kind == "rescan_unchecked"]
-        self.assertTrue(e, self.kinds())
-        self.assertEqual((e[-1].data["measured"], e[-1].data["checked"]),
-                         (self.candidate["meta"]["measured"], False))
-        self.assertEqual(self.server.adopt_payloads(), [], "unchecked candidates are not adopted by themselves")
-        adopted = second.adopt(result)
-        self.assertEqual(adopted.status, "replaced")
-        self.assertEqual(set(self.adopt_body()), {"candidate_hash"})
-        self.assertEqual(self.stored(second)["meta"]["measured"], self.candidate["meta"]["measured"])
-
-    def test_K30_the_rendered_html_alone_checks_it(self) -> None:
-        ticket = self.submitted(captured(html_v2()))
-        result = self.kit(auto_replace=True).rebuild_result(ticket, captured=html_v2())
-        self.assertEqual(result.status, "replaced")
-        self.assertTrue(result.checked)
-        self.assertNotIn("rescan_unchecked", self.kinds())
 
 
 if __name__ == "__main__":

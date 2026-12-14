@@ -1,8 +1,9 @@
 (async () => {
 const __o = __OLSSIGO_OPTIONS__;
-window.__OLSSIGO_MAX_NODES__ = __o.max_nodes;
-window.__OLSSIGO_MAX_HIDDEN_NODES__ = __o.max_hidden_nodes;
-window.__OLSSIGO_SENSITIVE_QUERY__ = __o.sensitive_query;
+const __g = { MAX_NODES: __o.max_nodes, MAX_HIDDEN_NODES: __o.max_hidden_nodes, SENSITIVE_QUERY: __o.sensitive_query };
+const __off = [];
+const __on = (type, listener) => { window.addEventListener(type, listener); __off.push([type, listener]); };
+try {
 (() => {
   'use strict';
   const MAX_TEXT = 300;
@@ -22,66 +23,7 @@ window.__OLSSIGO_SENSITIVE_QUERY__ = __o.sensitive_query;
     return whole.slice(0, last >= 0xD800 && last <= 0xDBFF ? MAX_TEXT - 1 : MAX_TEXT);
   }
 
-  window.__OLSSIGO_OWN_TEXT__ = ownText;
-})();
-(() => {
-  'use strict';
-  const NEXT_LINK = 'a[rel~="next"]';
-
-  const all = (root, selector) => {
-    try { return Array.from(root.querySelectorAll(selector)); } catch (_) { return []; }
-  };
-  const one = (root, selector) => {
-    if (selector === ':self') return root;
-    try { return root.querySelector(selector); } catch (_) { return null; }
-  };
-  const scopesOf = (doc, unit) => (unit.single || !unit.list_selector ? [doc] : all(doc, unit.list_selector));
-
-  function recordsIn(doc, unit) {
-    const found = new Set();
-    if (unit.single) {
-      for (const el of all(doc, unit.record_selectors[0] || '')) found.add(el);
-      return found;
-    }
-    for (const scope of scopesOf(doc, unit)) {
-      for (const sel of unit.record_selectors || []) for (const el of all(scope, sel)) found.add(el);
-    }
-    return found;
-  }
-
-  const textOf = (el) => (el ? window.__OLSSIGO_OWN_TEXT__(el) : null);
-
-  function textsOf(doc, unit) {
-    const scope = scopesOf(doc, unit)[0] || null;
-    const record = unit.single ? (all(doc, unit.record_selectors[0] || '')[0] || null)
-      : (scope ? (unit.record_selectors || []).map((sel) => all(scope, sel)[0]).find(Boolean) || null : null);
-    const out = { headers: {}, fields: {}, headings: {}, actions: {} };
-    (unit.headers || []).forEach((h, i) => {
-      const where = h.relative ? scope : doc;
-      const text = where ? textOf(one(where, h.selector)) : null;
-      if (text != null) out.headers[String(i)] = text;
-    });
-    for (const group of ['fields', 'headings', 'actions']) {
-      for (const item of unit[group] || []) {
-        const text = record ? textOf(one(record, item.selector)) : null;
-        if (text != null) out[group][item.key] = text;
-      }
-    }
-    return out;
-  }
-
-  function nextOf(doc, unit) {
-    const scope = scopesOf(doc, unit)[0] || null;
-    const out = {};
-    (unit.paginations || []).forEach((p, i) => {
-      const where = p.relative ? scope : doc;
-      const region = where ? one(where, p.selector) : null;
-      if (region && one(region, NEXT_LINK)) out[String(i)] = `${p.selector} ${NEXT_LINK}`;
-    });
-    return out;
-  }
-
-  window.__OLSSIGO_UNIT_COUNTS__ = { all, one, scopesOf, recordsIn, textsOf, nextOf };
+  __g.OWN_TEXT = ownText;
 })();
 (() => {
   'use strict';
@@ -146,7 +88,7 @@ window.__OLSSIGO_SENSITIVE_QUERY__ = __o.sensitive_query;
   const typedIn = (el) => el.localName === 'textarea' || el.hasAttribute('contenteditable');
 
   function walkFrom(root, index, { maxElements = Infinity, shape }) {
-    const own = window.__OLSSIGO_OWN_TEXT__;
+    const own = __g.OWN_TEXT;
     const rows = [];
     let over = false;
     const walk = (el, parent, index) => {
@@ -186,14 +128,14 @@ window.__OLSSIGO_SENSITIVE_QUERY__ = __o.sensitive_query;
     return { skeleton, oversize: skeleton === null, bytes: bytes.length, charset, text, doc };
   }
 
-  window.__OLSSIGO_RAW_SKELETON__ = { readRaw, decode, walkDocument, walkRoot, fingerprint, steps };
+  __g.RAW_SKELETON = { readRaw, decode, walkDocument, walkRoot, fingerprint, steps };
 })();
 (() => {
   'use strict';
 
   const QUIET_MS = 500;
 
-  const prev = window.__OLSSIGO_SETTLE__;
+  const prev = __g.SETTLE;
   if (prev && prev.version === 2) {
     return prev.read();
   }
@@ -265,128 +207,28 @@ window.__OLSSIGO_SENSITIVE_QUERY__ = __o.sensitive_query;
     observer = null;
   }
 
-  window.addEventListener('pagehide', stop);
-  window.addEventListener('pageshow', () => {
+  __on('pagehide', stop);
+  __on('pageshow', () => {
     if (stopped) { stopped = false; reset(); }
   });
 
-  window.__OLSSIGO_SETTLE__ = { version: 2, reset, read, stop };
+  __g.SETTLE = { version: 2, reset, read, stop };
   reset();
   return read();
 })();
 const __t0 = Date.now();
-let __settle = window.__OLSSIGO_SETTLE__ ? window.__OLSSIGO_SETTLE__.read() : null;
+let __settle = __g.SETTLE ? __g.SETTLE.read() : null;
 while (__settle && !__settle.settled && Date.now() - __t0 < __o.wait_ms) {
   await new Promise((done) => setTimeout(done, __o.poll_ms));
-  __settle = window.__OLSSIGO_SETTLE__.read();
+  __settle = __g.SETTLE.read();
 }
-const __probe = () => (() => {
-  'use strict';
-  const probe = window.__OLSSIGO_PROBE__ || {};
-  const U = window.__OLSSIGO_UNIT_COUNTS__;
-  const R = window.__OLSSIGO_RAW_SKELETON__;
-  const units = Array.isArray(probe.units) ? probe.units : [];
-  const headerNames = Array.isArray(probe.headerNames) ? probe.headerNames : [];
-  const markers = Array.isArray(probe.markers) ? probe.markers : [];
-  const shape = probe.shape || null;
-  const SCRIPT_LIMIT = 200;
-
-  function structureShape(root) {
-    const out = [];
-    const walk = (el, depth) => {
-      const tag = String(el.localName || el.tagName || '').toLowerCase();
-      if (shape.skip.includes(tag)) return;
-      const classes = String((el.getAttribute && el.getAttribute('class')) || '')
-        .split(/[\t\n\f\r ]+/).filter(Boolean).slice(0, shape.classLimit);
-      out.push([depth, tag, classes]);
-      if (depth < shape.depth) for (const kid of Array.from(el.children || [])) walk(kid, depth + 1);
-    };
-    walk(root, 0);
-    return out;
-  }
-
-  const shapesOf = (unit) => (shape ? Array.from(U.recordsIn(document, unit)).slice(0, shape.roots).map(structureShape) : null);
-
-  function readBody(bytes, contentType) {
-    if (R) {
-      return R.readRaw(bytes, contentType, { maxBytes: probe.bodyMaxBytes || Infinity,
-                                          maxElements: probe.skeletonMaxElements || Infinity, shape: probe.valueShape });
-    }
-    return { skeleton: null, oversize: false, bytes: bytes.length, charset: null, text: new TextDecoder().decode(bytes), doc: null };
-  }
-
-  async function fetchPage(credentials, cache) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), probe.timeoutMs || 15000);
-    try {
-      const res = await fetch(location.href, { credentials, cache, redirect: 'follow', signal: ctrl.signal });
-      const read = readBody(new Uint8Array(await res.arrayBuffer()), res.headers.get('content-type'));
-      const body = read.text || '';
-      const headers = {};
-      for (const name of headerNames) {
-        const value = res.headers.get(name);
-        if (value != null) headers[name] = value;
-      }
-      return {
-        status: res.status, url: res.url || null, redirected: res.redirected === true, headers,
-        markers: markers.filter((m) => m && body.includes(m)),
-        doc: units.length ? (read.doc || new DOMParser().parseFromString(body, 'text/html')) : null,
-        skeleton: probe.skeleton ? { skeleton: read.skeleton, oversize: read.oversize === true, bytes: read.bytes,
-                                     charset: read.charset } : null,
-      };
-    } catch (_) {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  function navigationStatus() {
-    try {
-      const nav = performance.getEntriesByType('navigation')[0];
-      return nav && nav.responseStatus ? nav.responseStatus : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  const meta = document.querySelector('meta[name="robots" i]');
-  const live = {
-    scripts: Array.from(document.scripts || []).map((s) => s.src).filter(Boolean).slice(0, SCRIPT_LIMIT),
-    cookies: String(document.cookie || '').split(';').map((c) => c.split('=')[0].trim()).filter(Boolean),
-    meta_robots: meta ? String(meta.getAttribute('content') || '') : null,
-    status: navigationStatus(),
-    elements: document.body && document.body.getElementsByTagName ? document.body.getElementsByTagName('*').length + 1 : null,
-  };
-
-  return (async () => {
-    const withoutCookies = probe.fetch && !probe.onlyCookies ? await fetchPage('omit', 'no-store') : null;
-    if (probe.fetch && probe.withCookies && probe.gapMs > 0) await new Promise((r) => setTimeout(r, probe.gapMs));
-    const withCookies = probe.fetch && probe.withCookies ? await fetchPage('include', 'force-cache') : null;
-    const answer = (r) => (r ? { status: r.status, url: r.url, redirected: r.redirected, headers: r.headers, markers: r.markers,
-                                 ...(r.skeleton ? { skeleton: r.skeleton } : {}) } : null);
-    const out = { url: location.href, live, raw: { with: answer(withCookies), without: answer(withoutCookies) }, units: {} };
-    for (const unit of units) {
-      out.units[unit.id] = {
-        scopes: unit.single || !unit.list_selector ? null : U.scopesOf(document, unit).length,
-        live: U.recordsIn(document, unit).size,
-        shapes: shapesOf(unit),
-        with: withCookies && withCookies.doc ? U.recordsIn(withCookies.doc, unit).size : null,
-        without: withoutCookies && withoutCookies.doc ? U.recordsIn(withoutCookies.doc, unit).size : null,
-        texts: U.textsOf(document, unit),
-        next: U.nextOf(document, unit),
-      };
-    }
-    return out;
-  })();
-})();
 const __collect = () => (() => {
   'use strict';
 
-  const MAX_NODES = Number.isInteger(window.__OLSSIGO_MAX_NODES__) && window.__OLSSIGO_MAX_NODES__ > 0
-    ? window.__OLSSIGO_MAX_NODES__ : 0;
-  const MAX_HIDDEN_NODES = window.__OLSSIGO_MAX_HIDDEN_NODES__ || 10000;
-  const SENSITIVE_QUERY = Array.isArray(window.__OLSSIGO_SENSITIVE_QUERY__) ? window.__OLSSIGO_SENSITIVE_QUERY__ : [];
+  const MAX_NODES = Number.isInteger(__g.MAX_NODES) && __g.MAX_NODES > 0
+    ? __g.MAX_NODES : 0;
+  const MAX_HIDDEN_NODES = __g.MAX_HIDDEN_NODES || 10000;
+  const SENSITIVE_QUERY = Array.isArray(__g.SENSITIVE_QUERY) ? __g.SENSITIVE_QUERY : [];
   const MAX_TEXT = 300;
   const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META',
                              'LINK', 'HEAD', 'IFRAME']);
@@ -634,7 +476,7 @@ const __collect = () => (() => {
   collect(body, null, body.parentElement
     ? Array.prototype.indexOf.call(body.parentElement.children, body) : 0);
   hiddenEls.forEach((el, tmp) => nodeIds.set(el, nextId + tmp));
-  window.__OLSSIGO_NODE_IDS__ = nodeIds;
+  __g.NODE_IDS = nodeIds;
 
   return {
     url: location.href,
@@ -661,18 +503,13 @@ const __collect = () => (() => {
   };
 })();
 const __c = __collect();
-let __access = null;
-if (__o.probe) {
-  window.__OLSSIGO_PROBE__ = __o.probe;
-  try { __access = await __probe(); } catch (e) { __access = { error: String(e && e.message || e) }; }
-}
 let __raw = null;
 if (__o.raw) {
   const __ctl = new AbortController();
   const __timer = setTimeout(() => __ctl.abort(), __o.raw.timeout_ms);
   try {
     const __res = await fetch(location.href, { credentials: 'omit', cache: 'no-store', redirect: 'follow', signal: __ctl.signal });
-    const __read = window.__OLSSIGO_RAW_SKELETON__.readRaw(new Uint8Array(await __res.arrayBuffer()), __res.headers.get('content-type'),
+    const __read = __g.RAW_SKELETON.readRaw(new Uint8Array(await __res.arrayBuffer()), __res.headers.get('content-type'),
       { maxBytes: __o.raw.max_bytes, maxElements: __o.raw.max_elements, shape: __o.raw.shape });
     __raw = { status: __res.status, skeleton: __read.skeleton, oversize: __read.oversize === true };
   } catch (e) {
@@ -696,8 +533,11 @@ return {
   hidden_nodes: __c.hidden_nodes,
   rel_next: Array.isArray(__c.rel_next) ? __c.rel_next : [],
   scroll: __c.scroll,
-  access: __access,
   html: '<!doctype html>\n' + document.documentElement.outerHTML,
   raw: __raw,
 };
+} finally {
+  if (__g.SETTLE) __g.SETTLE.stop();
+  for (const [type, listener] of __off) window.removeEventListener(type, listener);
+}
 })()

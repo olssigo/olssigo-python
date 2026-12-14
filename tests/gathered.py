@@ -1,15 +1,14 @@
 """The events of an `Olssigo`'s calls in one list — for the tests that look at every event of a run.
 
 `gathered(kit, into)` wraps an `Olssigo` so each call whose result carries events (`page.events` · `result.events` ·
-`maps().events` · `line.events`) also adds them to `into`; an exception from `raise_on` adds its page's events too.
+`maps().events` · `line.events`) also adds them to `into`.
 """
 
 from __future__ import annotations
 
 from typing import Any, List
 
-from olssigo import Olssigo
-from olssigo.errors import ReadError
+from legacy import Kit as Olssigo
 
 #: The calls whose result carries `events`.
 CALLS = ("read", "maps", "rebuild", "rebuild_result", "adopt", "revert")
@@ -26,12 +25,8 @@ class Gathered:
             return found
 
         def call(*args: Any, **kwargs: Any) -> Any:
-            try:
-                out = found(*args, **kwargs)
-            except ReadError as err:
-                self._into.extend(getattr(err.result, "events", None) or [])
-                raise
-            self._into.extend(out.events)
+            out = found(*args, **kwargs)
+            self._into.extend(getattr(out, "events", None) or [])
             return out
         return call
 

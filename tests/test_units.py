@@ -9,10 +9,11 @@ import unittest
 from unittest import mock
 from typing import Any, Dict
 
-from support import sample_map
-from olssigo import MemoryCache, Olssigo, ReasonKind, UnitKind, UnitPlace, Verdict
+from support import kinds, sample_map, texts
+from olssigo import Area, MemoryCache, Problem, ProblemKind, UnitKind, UnitPlace, Verdict
+from legacy import Kit as Olssigo
 from olssigo.reader import read
-from olssigo.results import UnitResult, page_of
+from olssigo.results import UnitReading, reading_of
 from test_read import Collect
 
 URL = sample_map("detail")["page"]["url"]
@@ -66,7 +67,7 @@ def shop_html(*, side: bool = True) -> str:
 
 
 def page(html: str, m: Dict[str, Any], **kw: Any):
-    return page_of(read(html, m, URL, check=False, on_event=Collect(), **kw))
+    return reading_of(read(html, m, URL, on_event=Collect(), **kw))
 
 
 class SchemaFacts(unittest.TestCase):
@@ -75,11 +76,11 @@ class SchemaFacts(unittest.TestCase):
         self.kit = Olssigo("olg_test", cache=MemoryCache())
 
     def test_fields_carry_what_the_scan_saw(self) -> None:
-        units = {u.list_key: u for u in self.kit.schema(shop_map()).units}
+        units = {u.key: u for u in self.kit.schema(shop_map()).units}
         main = {f["key"]: f for f in units[MAIN].fields}
         self.assertEqual(main["title"], {"key": "title", "type": "TEXT", "attr": "text", "many": False, "pair": False,
-                                         "role": "title", "fill_scan": 1.0, "hidden_scan": 0.0, "same_in_all": False,
-                                         "image_size": None})
+                                         "off": False, "off_by": None, "role": "title", "fill_scan": 1.0,
+                                         "hidden_scan": 0.0, "same_in_all": False, "image_size": None})
         self.assertIsNone(main["link"]["role"], "the record's main link has no role")
         self.assertEqual((main["price"]["fill_scan"], main["price"]["hidden_scan"]), (0.5, 0.5))
         self.assertIs(main["tag"]["same_in_all"], True)
@@ -90,7 +91,7 @@ class SchemaFacts(unittest.TestCase):
         self.assertEqual((seller["role"], seller["fill_scan"], seller["same_in_all"]), (None, 1.0, None))
 
     def test_units_carry_headers_and_actions(self) -> None:
-        units = {u.list_key: u for u in self.kit.schema(shop_map()).units}
+        units = {u.key: u for u in self.kit.schema(shop_map()).units}
         self.assertEqual([(k, u.has_headers, u.actions) for k, u in units.items()],
                          [(MAIN, True, ("more",)), (SIDE, False, ()), (SELLER, False, ())])
         plain = self.kit.schema(shop_map()).to_dict()["units"][0]
@@ -108,7 +109,7 @@ class SchemaFacts(unittest.TestCase):
             del base["fields"]
         for unit in self.kit.schema(m).units:
             for f in unit.fields:
-                with self.subTest(unit=unit.list_key, field=f["key"]):
+                with self.subTest(unit=unit.key, field=f["key"]):
                     self.assertEqual([f[k] for k in ("role", "fill_scan", "hidden_scan", "same_in_all", "image_size")],
                                      [None] * 5)
 
@@ -121,7 +122,7 @@ class SchemaFacts(unittest.TestCase):
         m["meta"]["baseline"]["units"]["set_2"] = {"record_count": 2, "fields": {
             "title": {"match_rate": 1, "value_rate": 0.5}, "price": {"match_rate": 1, "value_rate": 1}}}
         schema = {f["key"]: f for f in self.kit.schema(m).units[0].fields}
-        signals = page(shop_html(), m).signals[MAIN]["fields"]
+        signals = {i["key"]: i for i in page(shop_html(), m).lists}[MAIN]["signals"]["fields"]
         self.assertEqual(schema["title"]["fill_scan"], 0.875)
         for key in ("title", "link", "price", "tag", "thumb"):
             with self.subTest(key):
@@ -146,7 +147,7 @@ class Places(unittest.TestCase):
         self.kit = Olssigo("olg_test", cache=MemoryCache())
 
     def places(self, m: Dict[str, Any]) -> Dict[str, Any]:
-        return {u.list_key: u.place for u in self.kit.schema(m).units}
+        return {u.key: u.place for u in self.kit.schema(m).units}
 
     def test_where_each_unit_was_at_the_scan(self) -> None:
         main = self.places(placed_map())[MAIN]
@@ -188,7 +189,7 @@ class Places(unittest.TestCase):
     def test_a_read_gives_the_same_place(self) -> None:
         m = placed_map()
         p = page(shop_html(), m)
-        self.assertEqual({u.list_key: u.place for u in p.units}, self.places(m))
+        self.assertEqual({u.key: u.place for u in p.units}, self.places(m))
         self.assertNotIn("_places", p.to_dict())
 
 
@@ -196,21 +197,21 @@ class Units(unittest.TestCase):
 
     def test_one_place_per_unit_with_the_same_facts(self) -> None:
         p = page(shop_html(), shop_map())
-        self.assertEqual([(u.list_key, u.kind) for u in p.units],
+        self.assertEqual([(u.key, u.kind) for u in p.units],
                          [(MAIN, UnitKind.LIST), (SIDE, UnitKind.LIST), (SELLER, UnitKind.RECORD)])
         items = {i["key"]: i for i in p.lists + p.single_records}
         for u in p.units:
-            with self.subTest(u.list_key):
-                self.assertIsInstance(u, UnitResult)
-                self.assertEqual(u.verdict, items[u.list_key]["verdict"])
-                self.assertEqual(list(u.reasons), items[u.list_key]["reasons"])
-                self.assertEqual(u.name, items[u.list_key]["name"])
-                signals = p.signals[u.list_key]
+            with self.subTest(u.key):
+                self.assertIsInstance(u, UnitReading)
+                self.assertEqual(u.verdict, items[u.key]["verdict"])
+                self.assertEqual(texts(u.problems), texts(items[u.key]["problems"]))
+                self.assertEqual(u.name, items[u.key]["name"])
+                signals = items[u.key]["signals"]
                 self.assertEqual((u.records_now, u.records_scan),
                                  (signals["records"]["now"], signals["records"]["scan"]))
                 self.assertEqual({k: {n: v for n, v in f.items() if n != "role"} for k, f in u.fields.items()},
                                  signals["fields"])
-                self.assertEqual(u.rows(), p.records(list_key=u.list_key, all_units=True))
+                self.assertEqual(u.rows(), p.rows(unit=u.key, include_broken=True))
         main, side, seller = p.units
         self.assertEqual((main.records_now, main.records_scan, main.boxes), (6, 6, 1))
         self.assertEqual((side.records_now, side.boxes), (3, 1))
@@ -231,81 +232,46 @@ class Units(unittest.TestCase):
 
 
 class Kinds(unittest.TestCase):
-    """`unit.reason_kinds` — one `ReasonKind` per reason, made with the sentence; `reason_kinds` in the JSON."""
+    """`unit.problems` — each a `Problem` made with its kind, area and field; the same in the JSON."""
 
-    def test_one_kind_per_reason(self) -> None:
+    def test_one_problem_each(self) -> None:
         p = page(shop_html(side=False), shop_map())
         main, side, seller = p.units
-        self.assertEqual((main.reasons, main.reason_kinds), ((), ()))
-        self.assertEqual(len(side.reason_kinds), len(side.reasons))
-        self.assertIn(ReasonKind.NO_RECORDS, side.reason_kinds)
-        self.assertTrue(all(type(k) is ReasonKind for k in side.reason_kinds), "constants, not text")
-        self.assertEqual(dict(zip(side.reasons, side.reason_kinds, strict=True))["no records matched"],
-                         ReasonKind.NO_RECORDS)
+        self.assertEqual((main.problems, main.outside_core, main.core), ((), (), ()))
+        self.assertIn(ProblemKind.NO_RECORDS, kinds(side.problems))
+        self.assertTrue(all(type(x) is Problem for x in side.problems))
+        self.assertTrue(all(type(x.kind) is ProblemKind for x in side.problems), "constants, not text")
+        (gone,) = [x for x in side.problems if x.kind is ProblemKind.NO_RECORDS]
+        self.assertEqual((gone.area, gone.unit, gone.text), (Area.RECORDS, SIDE, "no records matched"))
 
     def test_in_the_json(self) -> None:
         p = page(shop_html(side=False), shop_map())
         plain = p.to_dict()
         (side,) = [u for u in plain["lists"] if u["key"] == SIDE]
-        self.assertEqual(side["reason_kinds"], [k.value for k in p.units[1].reason_kinds])
-        self.assertEqual(plain["reason_kinds"], [k.value for k in p.units[1].reason_kinds], "the page's, each once")
-        self.assertEqual(p.reason_kinds, plain["reason_kinds"])
-        self.assertIn(ReasonKind.NO_RECORDS, p.reason_kinds, "compares with the constant")
+        self.assertEqual(side["problems"], [x.to_dict() for x in p.units[1].problems])
+        self.assertEqual(plain["problems"], [x.to_dict() for x in p.problems])
+        self.assertIn(ProblemKind.NO_RECORDS, kinds(p.problems), "compares with the constant")
+        self.assertEqual(set(plain["problems"][0]), {"kind", "area", "field", "before", "now", "unit", "text"})
 
     def test_a_blocked_page_says_which(self) -> None:
         p = page(shop_html(), shop_map(), status=403)
         self.assertEqual(p.verdict, Verdict.BLOCKED)
-        self.assertTrue(all(ReasonKind.HTTP_STATUS in u.reason_kinds for u in p.units))
+        self.assertTrue(all(ProblemKind.HTTP_STATUS in kinds(u.problems) for u in p.units))
+        (status,) = {(x.area, x.now) for x in p.problems if x.kind is ProblemKind.HTTP_STATUS}
+        self.assertEqual(status, (Area.RESPONSE, 403))
 
-    def test_a_whole_page_verdict_has_none(self) -> None:
+    def test_a_whole_page_verdict_has_no_kind(self) -> None:
         for kw in ({"status": 404}, {"status": 502}, {"final_url": "https://shop.example.com/login"}):
             with self.subTest(kw):
                 p = page(shop_html(), shop_map(), **kw)
-                self.assertTrue(p.reasons)
-                self.assertEqual(p.reason_kinds, [])
-                self.assertTrue(all(u.reasons and u.reason_kinds == () for u in p.units))
-
-
-class VerdictFor(unittest.TestCase):
-
-    def setUp(self) -> None:
-        self.p = page(shop_html(side=False), shop_map())       # the side list is gone: the page is stale
-
-    def test_keeping_the_units_that_fit(self) -> None:
-        self.assertEqual(self.p.verdict, Verdict.STALE)
-        main, side, seller = self.p.units
-        self.assertEqual(self.p.verdict_for([main, seller]), Verdict.OK)
-        self.assertEqual(self.p.verdict_for([main, side]), Verdict.STALE)
-        self.assertEqual(self.p.verdict_for(self.p.units), Verdict.STALE)
-        self.assertEqual(self.p.verdict_for([MAIN, SELLER]), Verdict.OK, "keys do as well")
-        self.assertEqual(self.p.verdict_for(MAIN), Verdict.OK, "one unit alone")
-        self.assertEqual((self.p.verdict, self.p.ok), (Verdict.STALE, False), "it only computes")
-
-    def test_keeping_none_is_stale(self) -> None:
-        self.assertEqual(page(shop_html(), shop_map()).verdict_for([]), Verdict.STALE)
-
-    def test_a_key_of_another_page(self) -> None:
-        with self.assertRaises(ValueError):
-            self.p.verdict_for(["job_x.list_0"])
-
-    def test_the_whole_pages_word_stays(self) -> None:
-        for status, word in ((404, Verdict.GONE), (502, Verdict.UNAVAILABLE), (403, Verdict.BLOCKED)):
-            with self.subTest(status):
-                p = page(shop_html(), shop_map(), status=status)
-                self.assertEqual(p.verdict, word)
-                self.assertEqual(p.verdict_for([MAIN]), word)
-                self.assertEqual(p.verdict_for([]), word)
-        moved = page(shop_html(), shop_map(), final_url="https://shop.example.com/login")
-        self.assertEqual((moved.verdict, moved.verdict_for([MAIN])), (Verdict.MOVED, Verdict.MOVED))
-        browser = page('<html><head><script src="/app.js"></script></head><body><section class="main">'
-                       '<h2>Shop</h2><ul></ul></section></body></html>', shop_map())
-        self.assertEqual((browser.verdict, browser.verdict_for([MAIN])),
-                         (Verdict.NEEDS_BROWSER, Verdict.NEEDS_BROWSER))
-
+                self.assertTrue(p.problems)
+                self.assertEqual(set(kinds(p.problems)), {None})
+                self.assertTrue(all(u.problems and set(kinds(u.problems)) == {None} for u in p.units))
+                self.assertTrue(all(x.area is Area.RESPONSE for x in p.problems))
 
 
 def main_reasons(p: Any) -> list:
-    return list(next(u for u in p.units if u.list_key == MAIN).reasons)
+    return texts(next(u for u in p.units if u.key == MAIN).problems)
 
 
 class ReadSomeUnits(unittest.TestCase):
@@ -318,56 +284,10 @@ class ReadSomeUnits(unittest.TestCase):
     def read(self, html: str, **kw: Any):
         return self.kit.read(html, URL, map=shop_map(), **kw)
 
-    def test_the_point_a_unit_not_chosen_that_is_gone_does_not_make_the_page_stale(self) -> None:
-        whole = self.read(shop_html(side=False))
-        self.assertEqual(whole.verdict, Verdict.STALE, "the side list is gone")
-        self.assertEqual(whole.advice[0].kind, "rescan")
-        some = self.read(shop_html(side=False), units=[MAIN, SELLER])
-        self.assertEqual((some.verdict, some.ok, some.advice), (Verdict.OK, True, []))
-        self.assertEqual((some.reasons, some.reason_kinds), ([], []))
-        self.assertEqual([u.list_key for u in some.units], [MAIN, SELLER])
-        self.assertEqual({r["list_key"] for r in some.records()}, {MAIN, SELLER})
-        self.assertEqual(set(some.signals), {MAIN, SELLER})
-        self.assertEqual(some.read_units, [MAIN, SELLER])
-        self.assertEqual(some.to_dict()["read_units"], [MAIN, SELLER])
-        self.assertIsNone(whole.read_units, "every unit read: null")
-        self.assertIsNone(whole.to_dict()["read_units"])
-
     def test_the_rows_are_the_same_as_a_whole_read_gives(self) -> None:
         whole = self.read(shop_html())
         some = self.read(shop_html(), units=[MAIN])
-        self.assertEqual(some.records(), whole.records(list_key=MAIN))
-
-    def test_a_chosen_unit_that_broke_is_stale_for_the_same_reasons(self) -> None:
-        html = shop_html().replace('class="item"', 'class="row"')
-        whole = self.read(html, rendered=True)
-        some = self.read(html, units=[MAIN], rendered=True)
-        self.assertEqual(some.verdict, Verdict.STALE)
-        self.assertEqual(some.advice[0].kind, "rescan")
-        main = next(u for u in whole.units if u.list_key == MAIN)
-        self.assertEqual((some.units[0].reasons, some.units[0].reason_kinds), (main.reasons, main.reason_kinds))
-        self.assertEqual(list(some.reasons), list(main.reasons))
-        ok = self.read(html, units=[SIDE, SELLER])
-        self.assertEqual(ok.verdict, Verdict.OK, "the broken unit is not read")
-        self.assertEqual(whole.verdict, Verdict.STALE)
-
-    def test_plain_html_whether_it_came_whole_is_asked_of_the_whole_map(self) -> None:
-        """MAIN's markup changed, the other units have records: `stale` · `rescan`, as a whole read says — not
-        `needs_browser`. With no record anywhere it is `needs_browser`, as a whole read says."""
-        from olssigo import reader
-        html = shop_html().replace('class="item"', 'class="row"')
-        with mock.patch.object(reader, "_found_in", wraps=reader._found_in) as asked:
-            some = self.read(html, units=[MAIN])
-        self.assertEqual((some.verdict, some.advice[0].kind), (Verdict.STALE, "rescan"))
-        self.assertEqual((self.read(html).verdict, self.read(html).advice[0].kind), (Verdict.STALE, "rescan"))
-        self.assertEqual([u.list_key for u in some.units], [MAIN], "the others only answered that")
-        self.assertEqual((some.reasons, set(some.signals)), (main_reasons(some), {MAIN}))
-        self.assertEqual({r["list_key"] for r in some.records(all_units=True)}, set())
-        self.assertNotIn("needs_browser", [e.kind for e in some.events])
-        self.assertEqual(asked.call_count, 1)
-        empty = '<!doctype html><html><body><p>Nothing here</p></body></html>'
-        self.assertEqual(self.read(empty).verdict, Verdict.NEEDS_BROWSER)
-        self.assertEqual(self.read(empty, units=[MAIN]).verdict, Verdict.NEEDS_BROWSER)
+        self.assertEqual(some.rows(), whole.rows(unit=MAIN))
 
     def test_the_units_not_chosen_are_read_only_for_that(self) -> None:
         from olssigo import reader
@@ -380,21 +300,21 @@ class ReadSomeUnits(unittest.TestCase):
     def test_schema_units_and_unit_results_choose_too(self) -> None:
         lists = [u for u in self.kit.schema(shop_map()).units if u.kind == UnitKind.LIST]
         by_schema = self.read(shop_html(side=False), units=lists)
-        self.assertEqual([u.list_key for u in by_schema.units], [MAIN, SIDE])
+        self.assertEqual([u.key for u in by_schema.units], [MAIN, SIDE])
         whole = self.read(shop_html())
-        by_result = self.read(shop_html(), units=[u for u in whole.units if u.list_key == SELLER])
-        self.assertEqual([u.list_key for u in by_result.units], [SELLER])
+        by_result = self.read(shop_html(), units=[u for u in whole.units if u.key == SELLER])
+        self.assertEqual([u.key for u in by_result.units], [SELLER])
         twice = self.read(shop_html(), units=[MAIN, MAIN])
         self.assertEqual(twice.read_units, [MAIN], "a key given twice is read once")
 
     def test_a_key_the_map_does_not_read(self) -> None:
-        with self.assertRaisesRegex(ValueError, r"'job_x.list_0' is not a unit this map reads .*schema\(map\)\.units"):
+        with self.assertRaisesRegex(ValueError, r"'job_x.list_0' is not a unit this map reads .*page\.scan\.units"):
             self.read(shop_html(), units=[MAIN, "job_x.list_0"])
         off = shop_map()
         off["extract"]["lists"][1]["sets"][0]["off"] = True             # turned off in the extension
         with self.assertRaisesRegex(ValueError, "turned off in the extension"):
             self.kit.read(shop_html(), URL, map=off, units=[SIDE])
-        self.assertNotIn(SIDE, [u.list_key for u in self.kit.schema(off).units])
+        self.assertNotIn(SIDE, [u.key for u in self.kit.schema(off).units])
 
     def test_nothing_chosen_or_not_a_list(self) -> None:
         with self.assertRaisesRegex(ValueError, "units is empty"):

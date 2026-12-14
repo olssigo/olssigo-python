@@ -16,7 +16,8 @@ from typing import Any, List
 
 from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, past, no_sleep, waited_out
 from support import PROJECT
-from olssigo import DiskCache, LogLevel, MemoryCache, Olssigo, PageOptions, errors, settings
+from olssigo import DiskCache, MemoryCache, Olssigo as Connection, errors, settings
+from legacy import Kit as Olssigo
 from olssigo.errors import ServerUnavailable
 from world import captured, html_v1, html_v2, map_v1, map_v2
 
@@ -178,21 +179,6 @@ class Y06OldFiles(Case):
         self.assertEqual(left, ["sync.json"])
 
 
-class Y07NoOnEvent(Case):
-
-    def test_Y07_on_event_is_not_an_argument(self) -> None:
-        self.server.put(A, body=map_v1(), alias="Notices")
-        with self.assertRaises(TypeError):
-            self.kit(on_event=print)
-        with self.assertRaises(TypeError):
-            PageOptions("Notices", on_event=print)                           # type: ignore[call-arg]
-        kit = self.kit()
-        with self.assertRaises(TypeError):
-            kit.read(html_v1(), A, on_event=print)                           # type: ignore[call-arg]
-        with self.assertRaises(TypeError):
-            kit.rebuild(captured(html_v2(), url=A), on_event=print)          # type: ignore[call-arg]
-
-
 class Y08PageEvents(Case):
 
     def setUp(self) -> None:
@@ -201,24 +187,9 @@ class Y08PageEvents(Case):
         self.server.put(A, body=map_v1(), extracted_at="2026-11-01T00:00:00Z")
         self.page_id = self.server.pages[handle_of(A)]["page_id"]
 
-    def test_Y08_the_read_carries_its_events(self) -> None:
-        kit = self.kit()
-        kit.maps(group="default")
-        stale = kit.read(html_v2(), A, spares=False)
-        (event,) = [e for e in stale.events if e.kind == "stale"]
-        self.assertEqual((event.page_id, event.alias), (self.page_id, "Notices"))
-        self.assertIn("stale", [e["kind"] for e in stale.to_dict()["events"]])
-        self.assertEqual(json.loads(stale.to_json())["events"], stale.to_dict()["events"])
-        spare = kit.read(html_v2(), A)
-        self.assertIn("spare_used", [e.kind for e in spare.events])
-        self.assertEqual(kit.read(html_v1(), A).events, [], "a page that fits has no events")
-        with self.assertRaises(errors.MapStale) as caught:
-            kit.read(html_v2(), A, spares=False, raise_on=("stale",))
-        self.assertIn("stale", [e.kind for e in caught.exception.result.events])
-
     def test_Y08_a_map_file_has_no_page(self) -> None:
-        page = self.kit().read(html_v2(), A, map=map_v1())
-        (event,) = [e for e in page.events if e.kind == "stale"]
+        page = self.kit().read(html_v1(), "https://elsewhere.example/x", map=map_v1())
+        (event,) = [e for e in page.events if e.kind == "other_page"]
         self.assertEqual((event.page_id, event.alias), (None, None))
         self.assertNotIn("result", event.to_dict())
 
@@ -231,35 +202,41 @@ class Y09RebuildEvents(Case):
         kit = self.kit(auto_replace=True)
         kit.maps(group="default")
         replaced = kit.rebuild(captured(html_v2(), url=A))
-        self.assertEqual(replaced.status, "replaced")
-        (event,) = [e for e in replaced.events if e.kind == "map_replaced"]
+        self.assertEqual(replaced.status, "adopted")
+        (event,) = [e for e in replaced.events if e.kind == "map_adopted"]
         self.assertIn("key_changes", event.data)
-        self.assertIn("map_replaced", [e["kind"] for e in replaced.to_dict()["events"]])
+        self.assertIn("map_adopted", [e["kind"] for e in replaced.to_dict()["events"]])
         self.server.rescans_on = False
         skipped = kit.rebuild(captured(html_v2(), url=A))
         self.assertEqual(skipped.status, "skipped")
-        self.assertIn("rescan_skipped", [e.kind for e in skipped.events])
+        self.assertIn("rebuild_skipped", [e.kind for e in skipped.events])
         self.server.rescans_on = True
-        back = kit.revert(A)
-        self.assertIn("map_reverted", [e.kind for e in back.events])
-        self.assertIn("map_reverted", [e["kind"] for e in back.to_dict()["events"]])
+        loud = self.kit()
+        loud.maps(group="default")
+        with self.assertLogs("olssigo", "INFO") as logs:
+            loud.revert(A)
+        self.assertTrue(any("map_reverted" in line for line in logs.output), "revert's event goes to the log")
 
 
 class Y10Logs(Case):
 
-    def test_Y10_logs_by_level_and_events_either_way(self) -> None:
+    def test_Y10_the_apps_logging_chooses_and_events_are_there_either_way(self) -> None:
         self.server.put(A, body=map_v1(), alias="Notices")
         kit = self.kit()
         kit.maps(group="default")
+        elsewhere = "https://elsewhere.example/x"
         with self.assertLogs("olssigo", "WARNING") as logs:
-            page = kit.read(html_v2(), A, spares=False)
-        self.assertTrue(any(" stale Notices" in m for m in logs.output))
-        self.assertIn("stale", [e.kind for e in page.events])
-        quiet = self.kit(log_level=LogLevel.OFF, cache=MemoryCache())
+            page = kit.read(html_v1(), elsewhere, map=A)
+        self.assertTrue(any(" other_page Notices" in m for m in logs.output))
+        self.assertIn("other_page", [e.kind for e in page.events])
+        logger = logging.getLogger("olssigo")
+        saved = logger.disabled
+        self.addCleanup(setattr, logger, "disabled", saved)
+        logger.disabled = True                                       # the app turns the SDK's lines off
+        quiet = self.kit(cache=MemoryCache())
         quiet.maps(group="default")
-        with self.assertNoLogs("olssigo", "DEBUG"):
-            page = quiet.read(html_v2(), A, spares=False)
-        self.assertIn("stale", [e.kind for e in page.events])
+        page = quiet.read(html_v1(), elsewhere, map=A)
+        self.assertIn("other_page", [e.kind for e in page.events])
 
 
 class Y12PastTheMinuteLimit(Case):
@@ -301,20 +278,19 @@ class Y13Targets(Case):
         return sorted(m.url for m in lines)
 
     def test_Y13_a_target_is_needed(self) -> None:
-        kit = self.kit()
-        for kwargs, said in (
-                ({}, 'maps() needs group= or page_ids= — a group id or name from the console (or "default"), or a '
-                     'list of Page IDs'),
-                ({"group": "default", "page_ids": [self.page_id(url_of(1))]},
-                 "maps() takes group= or page_ids=, not both"),
-                ({"page_ids": []}, "page_ids is a list of Page IDs (pg_…), not []"),
-                ({"page_ids": self.page_id(url_of(1))},
-                 f"page_ids is a list of Page IDs (pg_…), not {self.page_id(url_of(1))!r}"),
-                ({"page_ids": ["Notices"]}, "page_ids is a list of Page IDs (pg_…), not 'Notices'"),
-                ({"page_ids": [7]}, "page_ids is a list of Page IDs (pg_…), not 7")):
-            with self.subTest(kwargs):
+        olssigo_ = Connection(KEY, base_url=self.server.url, cache=MemoryCache())
+        one = self.page_id(url_of(1))
+        group_said = 'group is a group id or name from the console or "default", not {!r}'
+        for call, value, said in (
+                (olssigo_.group, None, group_said.format(None)),
+                (olssigo_.group, "", group_said.format("")),
+                (olssigo_.pages, [], "page_ids is a list of Page IDs (pg_…), not []"),
+                (olssigo_.pages, one, f"page_ids is a list of Page IDs (pg_…), not {one!r}"),
+                (olssigo_.pages, ["Notices"], "page_ids is a list of Page IDs (pg_…), not 'Notices'"),
+                (olssigo_.pages, [7], "page_ids is a list of Page IDs (pg_…), not 7")):
+            with self.subTest(call=call.__name__, value=value):
                 with self.assertRaises(ValueError) as caught:
-                    kit.maps(**kwargs)
+                    call(value)
                 self.assertEqual(str(caught.exception), said)
         self.assertEqual(self.paths(), [], "asked the server before the arguments were checked")
 
@@ -398,10 +374,15 @@ class Y13Targets(Case):
         first.maps(group="grp_a")
         second.maps(group="grp_b")                       # read the folder before the first wrote? both are kept
         first.maps(page_ids=[self.page_id(url_of(3))])
-        third = self.kit()                                # never called maps(): reads what the folder holds
+        before = len(self.server.seen())
+        third = self.kit()                                # within the interval: loads from what the folder holds
+        third.maps(group="grp_a")
+        third.maps(group="grp_b")
+        third.maps(page_ids=[self.page_id(url_of(3))])
         for url in (url_of(1), url_of(2), url_of(3)):
             with self.subTest(url):
                 self.assertEqual(third.read(html_v1(), url).verdict, "ok")
+        self.assertEqual(len(self.server.seen()), before, "nothing asked")
 
     def test_Y13_a_group_gone_since(self) -> None:
         kit = self.kit()

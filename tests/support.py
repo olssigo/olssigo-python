@@ -18,3 +18,15 @@ def sample_map(name: str) -> Any:
     """A sample map, by name."""
     with open(os.path.join(MAPS, f"{name}.json"), encoding="utf-8") as handle:
         return json.load(handle)
+
+
+def texts(problems: Any) -> list:
+    """The sentences of a list of problems (`Problem`s, or their JSON)."""
+    from olssigo.problems import Problem
+    return [Problem.of(p).text for p in problems or ()]
+
+
+def kinds(problems: Any) -> list:
+    """The kinds of a list of problems (`Problem`s, or their JSON) — None for a whole-page problem."""
+    from olssigo.problems import Problem
+    return [Problem.of(p).kind for p in problems or ()]

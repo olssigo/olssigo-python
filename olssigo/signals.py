@@ -52,16 +52,17 @@ def _agreed(values: List[Any]) -> Any:
 
 
 def field_scan(sets: Sequence[Mapping[str, Any]], baselines: Sequence[Mapping[str, Any]], key: str,
-               single: bool) -> Dict[str, Any]:
+               single: bool, live_only: bool = True) -> Dict[str, Any]:
     """What the scan recorded of one field, over the sets of a unit that hold it (turned-off fields excluded):
     `fill` (share of records with a value), `hidden` (share of records where its place was hidden), `same_in_all`
     (every record held the same value — lists' value fields only), `size` (an image's size class) and `shape` (the
     value shape). A field in several sets weighs its rates by each set's records; `same_in_all` is then False if it
     varied in any set and else unknown (the sets may hold different values), and `size` · `shape` are kept only if
-    every set agrees. Unknown is None. `baselines` are the sets' baselines as `observe.baseline_of` gives them."""
+    every set agrees. Unknown is None. `baselines` are the sets' baselines as `observe.baseline_of` gives them;
+    `live_only=False` reads a field that is off too."""
     entries = [(bb.get("fields", {}).get(key) or {}, _count(bb, single))
                for ss, bb in zip(sets, baselines, strict=False)
-               if any(isinstance(x, Mapping) and x.get("key") == key and not x.get("off")
+               if any(isinstance(x, Mapping) and x.get("key") == key and (not live_only or not x.get("off"))
                       for x in ss.get("fields") or [])]
     # a recorded field without `hidden_rate` was never hidden; a field the scan did not record is unknown
     hidden = [((_numeric(e.get("hidden_rate")) or 0.0) if e else None, c) for e, c in entries]

@@ -1,5 +1,5 @@
-"""What `Olssigo` returns: `Page` (one read) and `Rebuild` (one rebuild), both convertible to plain JSON
-(`to_dict()`, `to_json()`).
+"""What a read and a rebuild give: `Reading` (one read of a page) and `RebuildResult` (one rebuild), both plain JSON
+with `to_dict()` · `to_json()`.
 """
 
 from __future__ import annotations
@@ -7,155 +7,140 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from olssigo.advice import advise
 from olssigo.clock import parse_utc, utc_text
-from olssigo.constants import LeftOutReason, ReasonKind, RebuildUnit, UnitKind, Verdict
+from olssigo.constants import (AdviceKind, Area, LeftOutReason, RebuildReason, RebuildStatus, RebuildUnit, UnitKind,
+                               Verdict)
 from olssigo.place import UnitPlace
+from olssigo.problems import Problem
 from olssigo.reader import Document, Result, _node, _retry_after
-from olssigo.rescan import _measured
 from olssigo.response import ORDER as RESPONSE_WORDS
-from olssigo.verdict import worst
 
-__all__ = ["Page", "UnitResult", "Rebuild", "page_of", "no_map", "rebuilt", "USABLE", "NOT_OK"]
+__all__ = ["Reading", "UnitReading", "RebuildResult", "RebuildSkip", "LastRebuild", "reading_of", "no_map",
+           "rebuilt", "USABLE"]
 
-FORMAT = "olssigo.page/1"
-#: Verdicts whose data may be used — `page.ok`.
+FORMAT = "olssigo.reading/1"
+#: Verdicts whose data may be used — `reading.usable`.
 USABLE = (Verdict.OK, Verdict.DEGRADED)
-#: Verdicts a script may ask to get as exceptions (`raise_on=`).
-NOT_OK = tuple(v for v in Verdict if v not in USABLE)
 _NEEDS_BROWSER = "the plain HTML has no records for this map — fetch it with a browser and pass rendered=True"
-#: Verdicts about the whole page, not its units — `verdict_for` gives them back whatever units are kept.
-_PAGE_WIDE = (Verdict.GONE, Verdict.UNAVAILABLE, Verdict.MOVED, Verdict.NEEDS_BROWSER, Verdict.NO_MAP)
 
 
 @dataclass(frozen=True)
-class UnitResult:
-    """What one read found of one unit — `page.units`, in the map's order (lists, then single records).
+class UnitReading:
+    """What one read found of one unit — `reading.units`, in the map's order (lists, then single records).
 
-    - `list_key` · `kind` (`olssigo.UnitKind`) · `name` · `verdict` (`olssigo.Verdict`) · `reasons`.
-    - `reason_kinds`: one `olssigo.ReasonKind` per reason, in the same order — branch on these, not on the
-      sentences. Empty when the page's verdict is `gone` · `unavailable` · `moved` (the verdict says it).
-    - `records_now`: the records on the page now, counted as the scan counted them (`signals[key]["records"]["now"]`);
-      `records_scan`: the scan's count. `rows()` can hold fewer — boxes turned off, or only the visible ones read.
+    - `key` · `kind` (`UnitKind`) · `name` · `verdict` (`Verdict`).
+    - `problems`: what gave the verdict (`Problem`s); `outside_core`: what was found about fields and areas outside the
+      core, which gives no verdict; `core`: the core that applied — its field keys, then its areas (empty: everything
+      counted).
+    - `records_now`: the records on the page now, counted as the scan counted them; `records_scan`: the scan's count.
+      `rows()` can hold fewer — boxes turned off, or only the visible ones read.
     - `boxes`: the boxes read (a single record: 1 when it was found, else 0).
-    - `fields`: per field key, `role` (`title` · `value` · `body` · None) and this read's signals — `fill_now` ·
-      `fill_scan` · `same_now` · `placeholder_now` · `shape_now` · `shape_scan`.
-    - `place` (`olssigo.UnitPlace`): where the unit was when the page was scanned, in that window — the same as
-      `schema(map)` gives (this read draws no page, so it cannot say where the unit is now); None in older maps.
-    - `unrepaired_at` (UTC `datetime`): when a rebuild last could not fix this unit; None when none could not. It
-      changes no verdict — a unit that does not read is `stale` either way.
-    - `rows()`: this unit's rows, the same as `page.records(list_key=…, all_units=True)`.
-
-    A view of `page.lists`, `page.single_records` and `page.signals` — not in the page's JSON."""
-    list_key: str
+    - `fields`: per field key that is on, `role` (`title` · `value` · `body` · None) and this read's signals —
+      `fill_now` · `fill_scan` · `same_now` · `placeholder_now` · `shape_now` · `shape_scan`.
+    - `place` (`UnitPlace`): where the unit was when the page was scanned; None in older maps.
+    - `unfixed_since` (UTC `datetime`): when a rebuild last could not fix this unit — it is then left out of the page's
+      verdict (`reading.unfixed`); None when none could not.
+    - `rows()`: this unit's rows, the same as `reading.rows(unit=key, include_broken=True)`."""
+    key: str
     kind: UnitKind
     name: Optional[str]
     verdict: Verdict
-    reasons: Tuple[str, ...]
-    reason_kinds: Tuple[ReasonKind, ...]
+    problems: Tuple[Problem, ...]
+    outside_core: Tuple[Problem, ...]
+    core: Tuple[str, ...]
     records_now: Optional[int]
     records_scan: Optional[int]
     boxes: int
     fields: Dict[str, Dict[str, Any]]
     place: Optional[UnitPlace] = None
-    unrepaired_at: Optional[datetime] = None
-    _page: Any = field(default=None, repr=False, compare=False)
+    unfixed_since: Optional[datetime] = None
+    _reading: Any = field(default=None, repr=False, compare=False)
 
     def rows(self) -> List[Dict[str, Any]]:
-        return self._page.records(list_key=self.list_key, all_units=True) if self._page is not None else []
+        return self._reading.rows(unit=self.key, include_broken=True) if self._reading is not None else []
 
 
-class Page(Document):
-    """One read with a map. Rows come from `records()`; the SDK gives rows no identity.
+@dataclass(frozen=True)
+class RebuildSkip:
+    """Why `reading.should_rebuild` is False: `reason` (`RebuildReason` — `off` · `offline` · `not_broken` ·
+    `interval` · `already_tried` · `blocked` · `sdk_too_old`) and `retry_at` (UTC `datetime`, for `interval` and
+    `already_tried`: from when it may be sent; None: only with `force=True`)."""
+    reason: RebuildReason
+    retry_at: Optional[datetime] = None
 
-    Attributes: `verdict` (`olssigo.Verdict`), `ok` (the data may be used), `reasons`, `reason_kinds` (the
-    `olssigo.ReasonKind`s of the units' reasons, each once, in order — none for a whole-page verdict), `candidates`
-    (Page IDs when several maps match a `no_map` address; read with `map=`), `page_id` (None for a map file),
-    `page_key`, `lists` and `single_records` (per unit: verdict, reasons, boxes and rows, signals), `signals`,
-    `units` (the same per unit, one `UnitResult` each), `next_page`, `map_id`, `map_role` (`olssigo.MapRole`),
-    `retry_after`, `same_page`, `page_no`, `vendors_seen`, `challenge_marks` (the page looks like a human check —
-    see `olssigo.advice`), `read_without`, `read_units` (the list keys `read(units=…)` read — None when it read
-    every unit), `advice` (`olssigo.Advice`s — what to try next, cheapest first; empty
-    when the data is usable) and `events` (`olssigo.Event`s). The JSON holds the usable rows under `records`; each
-    unit of `lists` · `single_records` has its `reasons` and `reason_kinds`."""
+    def to_dict(self) -> Dict[str, Any]:
+        return {"reason": self.reason.value, "retry_at": utc_text(self.retry_at) if self.retry_at else None}
 
-    def records(self, *, list_key: Optional[str] = None, all_units: bool = False) -> List[Dict[str, Any]]:
-        """Flat rows, each led by `list_key`. By default only units whose verdict is `ok` or `degraded`, so a `stale`
-        page still gives the rows of the units that fit; `all_units=True` gives every unit's rows. `list_key=` keeps
-        one unit's rows."""
-        rows = self["_all_records"] if all_units else self["records"]
-        return [row for row in rows if list_key is None or row.get("list_key") == list_key]
+
+class Reading(Document):
+    """One read of a page. JSON with attributes (`reading.verdict`, `reading["verdict"]`); `to_dict()` gives it plain.
+
+    - `verdict` (`Verdict`) · `usable` (`ok` or `degraded`: the rows can be used).
+    - `problems`: what gave the verdict (`Problem`s — the whole page's first, then each unit's); `outside_core`: what
+      was found outside the core, which gives no verdict; `unfixed`: the units a rebuild could not fix — left out of
+      the verdict.
+    - `rows(unit=None, include_broken=False)`: the rows of the units that read (`ok` · `degraded`); `units`: one
+      `UnitReading` per unit.
+    - What to do next: `try_browser` (fetching with a browser may help) · `retry_after` (seconds the site asked to
+      wait) · `should_rebuild` (rebuilding is on, due, and a unit needs it) with `rebuild_skip` (why not) ·
+      `rebuild(captured)`.
+    - `next_page` (the next page's address, when the map has a pager) · `page_id` · `page_key` · `map_id` · `map_role`
+      (`MapRole` — the current map or a spare read it) · `url` · `page_no` · `same_page` · `vendors_seen` ·
+      `challenge_marks` · `read_without` · `read_units` · `events`."""
+
+    def rows(self, *, unit: Optional[str] = None, include_broken: bool = False) -> List[Dict[str, Any]]:
+        """Flat rows, each led by `list_key`. By default only the units that read (`ok` · `degraded`), so a page with a
+        broken unit still gives the others' rows; `include_broken=True` gives every unit's. `unit=` keeps one unit."""
+        rows = self["_all_rows"] if include_broken else self["rows"]
+        return [row for row in rows if unit is None or row.get("list_key") == unit]
 
     @property
-    def units(self) -> Tuple[UnitResult, ...]:
-        """One `UnitResult` per unit read, in the map's order — what `lists`, `single_records` and `signals` say of
-        each, in one place. Not in the JSON (`to_dict()`): it repeats those."""
+    def units(self) -> Tuple[UnitReading, ...]:
+        """One `UnitReading` per unit read, in the map's order. Not in the JSON: it repeats `lists` ·
+        `single_records`."""
         roles = self.get("_roles") or {}
         places = self.get("_places") or {}
-        out: List[UnitResult] = []
+        out: List[UnitReading] = []
         for kind, items in ((UnitKind.LIST, self["lists"]), (UnitKind.RECORD, self["single_records"])):
             for item in items:
                 key = item["key"]
                 signals = item.get("signals") or {}
                 counts = signals.get("records") or {}
                 mine = roles.get(key) or {}
-                out.append(UnitResult(
-                    list_key=key, kind=kind, name=item.get("name"), verdict=Verdict(item["verdict"]),
-                    reasons=tuple(item.get("reasons") or ()),
-                    reason_kinds=tuple(ReasonKind(k) for k in item.get("reason_kinds") or ()),
-                    records_now=counts.get("now"),
-                    records_scan=counts.get("scan"),
+                out.append(UnitReading(
+                    key=key, kind=kind, name=item.get("name"), verdict=Verdict(item["verdict"]),
+                    problems=tuple(Problem.of(p) for p in item.get("problems") or ()),
+                    outside_core=tuple(Problem.of(p) for p in item.get("outside_core") or ()),
+                    core=tuple(item.get("core") or ()),
+                    records_now=counts.get("now"), records_scan=counts.get("scan"),
                     boxes=len(item.get("boxes") or ()) if kind is UnitKind.LIST else int(item.get("row") is not None),
                     fields={k: {"role": mine.get(k), **dict(v)} for k, v in (signals.get("fields") or {}).items()},
-                    place=places.get(key), unrepaired_at=parse_utc(item.get("unrepaired_at")), _page=self))
+                    place=places.get(key), unfixed_since=parse_utc(item.get("unfixed_since")), _reading=self))
         return tuple(out)
 
-    def verdict_for(self, units: Union[UnitResult, str, Iterable[Union[UnitResult, str]]]) -> Verdict:
-        """The page's verdict over only the units you keep — `UnitResult`s of `units`, or their `list_key`s. It changes
-        nothing: the page's own `verdict` and `ok` stay as they are.
+    def rebuild(self, captured: Mapping[str, Any], *, units: Optional[Any] = None,
+                force: bool = False) -> "RebuildResult":
+        """Rebuild this page's map from `captured` — what `page.capture_script()` returned, run in your browser on the
+        page (`tab.evaluate(script)` · `driver.execute_script("return " + script)` · any browser). The SDK never drives
+        a browser. Sends nothing when `should_rebuild` is False (`skipped`, with `rebuild_skip`'s reason) — so check
+        `should_rebuild` before capturing.
 
-        A verdict about the whole page (`gone` · `unavailable` · `moved` · `needs_browser` · `no_map`, and `blocked`
-        when every unit is) is given back as it is. Otherwise it is the worst of the kept units' verdicts, in the order
-        `ok` < `degraded` < `stale` < `blocked`. Keeping none is `stale`: nothing on the page is usable. A key that is
-        not one of this page's units raises `ValueError`."""
-        page = Verdict(self["verdict"])
-        mine = {u.list_key: u for u in self.units}
-        if page in _PAGE_WIDE or (page is Verdict.BLOCKED and mine
-                                  and all(u.verdict is Verdict.BLOCKED for u in mine.values())):
-            return page
-        given = [units] if isinstance(units, (str, UnitResult)) else list(units)
-        keys = [u.list_key if isinstance(u, UnitResult) else u for u in given]
-        unknown = [k for k in keys if k not in mine]
-        if unknown:
-            raise ValueError(f"{unknown[0]!r} is not a unit of this page — keep units of `page.units`")
-        if not keys:
-            return Verdict.STALE
-        return Verdict(worst(mine[k].verdict.value for k in keys))
+        The captured page is read with the map first; only the units `RebuildRules.when` names that it reads broken are
+        sent — none: `skipped` (`not_broken`). The page's open rebuild (from any machine) is taken up first, with no
+        credits. `units` sends those units as they are; `force=True` goes past `RebuildRules.every` and units tried
+        lately (rebuilding off and block screens still send nothing). A rebuild never runs by itself."""
+        page = self.get("_page")
+        if page is None:
+            raise ValueError("this reading has no page to rebuild")
+        return page._rebuild(self, captured, units=units, force=force)
 
 
-def _sdk_version() -> str:
-    from olssigo import __version__
-    return __version__
-
-
-def _reasons(items: List[Mapping[str, Any]]) -> List[str]:
-    out: List[str] = []
-    for item in items:
-        for r in item.get("reasons") or []:
-            if r not in out:
-                out.append(r)
-    return out
-
-
-def _kinds(items: List[Mapping[str, Any]]) -> List[str]:
-    out: List[str] = []
-    for item in items:
-        for k in item.get("reason_kinds") or []:
-            if k not in out:
-                out.append(k)
-    return out
+def _problems(items: List[Mapping[str, Any]], name: str) -> List[Problem]:
+    """The units' problems under `name`, in the map's order."""
+    return [Problem.of(p) for item in items for p in item.get(name) or []]
 
 
 def _next_page(lists: List[Mapping[str, Any]]) -> Optional[str]:
@@ -171,22 +156,27 @@ def _usable_rows(rows: List[Dict[str, Any]], units: List[Mapping[str, Any]]) -> 
     return [row for row in rows if row.get("list_key") in usable]
 
 
-def page_of(result: Result, *, status: Optional[int] = None, headers: Optional[Mapping[str, str]] = None,
-            page_key: Optional[str] = None, page_id: Optional[str] = None, rendered: bool = False,
-            final_url: Optional[str] = None, hints: Optional[Mapping[str, Any]] = None,
-            read_units: Optional[Iterable[str]] = None) -> Page:
-    """The `Page` of a reader `Result`. `needs_browser` replaces the verdict unless it is `blocked` or a response
-    word (the same order as `reader.raise_for`). `hints` are the map's fetch hints for the advice (`viewport`,
-    `locale`, `wait_for`, `delay`, `proxy`, `sign_in`, and `antibot` — the vendors the map already knew).
-    `read_units`: the list keys `read(units=…)` chose (None: every unit was read)."""
+def _sdk_version() -> str:
+    from olssigo import __version__
+    return __version__
+
+
+def reading_of(result: Result, *, status: Optional[int] = None, headers: Optional[Mapping[str, str]] = None,
+               page_key: Optional[str] = None, page_id: Optional[str] = None, rendered: bool = False,
+               final_url: Optional[str] = None, hints: Optional[Mapping[str, Any]] = None,
+               read_units: Optional[List[str]] = None) -> Reading:
+    """The `Reading` of a reader `Result`. `needs_browser` replaces the verdict unless it is `blocked` or a response
+    word. `hints` are the map's fetch hints, for `try_browser`. `read_units`: the units `read(units=…)` chose."""
     inner = result["page"]
     verdict = inner["verdict"]
     plain = result.to_dict()
     lists, singles = plain["lists"], plain["records"]
-    reasons = _reasons(lists + singles)
+    for item in lists + singles:                                  # the map file's `unrepaired_at`, in the SDK's words
+        item["unfixed_since"] = item.pop("unrepaired_at", None)
+    problems = _problems(lists + singles, "problems")
     if inner["needs_browser"] and verdict not in ("blocked",) + RESPONSE_WORDS:
         verdict = "needs_browser"
-        reasons = [_NEEDS_BROWSER] + reasons
+        problems = [Problem(None, Area.RESPONSE, _NEEDS_BROWSER)] + problems
     retry = None
     if (verdict == "blocked" and status in (429, 503)) or verdict == "unavailable":
         retry = _retry_after(headers)
@@ -194,45 +184,44 @@ def page_of(result: Result, *, status: Optional[int] = None, headers: Optional[M
     known = set((hints or {}).get("antibot") or ())
     marks = bool(inner.get("challenge_marks"))
     advice = [] if verdict in USABLE else advise(
-        verdict, reasons, status=status, retry_after=retry, rendered=rendered, marks=marks, vendors=vendors,
-        new_vendors=[v for v in vendors if v not in known], hints=hints, final_url=final_url)
+        verdict, list(dict.fromkeys(p.text for p in problems)), status=status, retry_after=retry, rendered=rendered,
+        marks=marks, vendors=vendors, new_vendors=[v for v in vendors if v not in known], hints=hints,
+        final_url=final_url)
     used = result.get("map_used") or {}
-    signals = {item["key"]: item.get("signals") for item in lists + singles}
     rows = [dict(row) for row in result.flat()]
-    page = Page(_node({
+    reading = Reading(_node({
         "format": FORMAT, "sdk": _sdk_version(), "url": inner["url"],
-        "verdict": verdict, "ok": verdict in USABLE, "reasons": reasons, "reason_kinds": _kinds(lists + singles),
-        "candidates": [], "page_id": page_id, "page_key": page_key,
-        "records": _usable_rows(rows, lists + singles), "_all_records": rows,
-        "lists": lists, "single_records": singles, "signals": signals,
-        "next_page": _next_page(lists),
+        "verdict": verdict, "usable": verdict in USABLE, "problems": problems,
+        "outside_core": _problems(lists + singles, "outside_core"),
+        "unfixed": [item["key"] for item in lists + singles if item.get("unfixed_since")],
+        "page_id": page_id, "page_key": page_key,
+        "rows": _usable_rows(rows, lists + singles), "_all_rows": rows,
+        "lists": lists, "single_records": singles, "next_page": _next_page(lists),
         "map_id": used.get("map_id", inner.get("map_id")), "map_role": used.get("role"),
-        "retry_after": retry, "same_page": inner["same_page"], "page_no": inner["page_no"],
+        "try_browser": not rendered and any(a.kind == AdviceKind.RENDER for a in advice),
+        "retry_after": retry, "should_rebuild": False, "rebuild_skip": RebuildSkip(RebuildReason.OFF),
+        "same_page": inner["same_page"], "page_no": inner["page_no"],
         "vendors_seen": vendors, "challenge_marks": marks, "read_without": list(inner["read_without"]),
-        "read_units": None if read_units is None else list(read_units),
-        "advice": advice, "events": [],
+        "read_units": None if read_units is None else list(read_units), "events": [],
     }))
-    dict.__setitem__(page, "_roles", dict(result.get("_roles") or {}))
-    dict.__setitem__(page, "_places", dict(result.get("_places") or {}))
-    return page
+    dict.__setitem__(reading, "_roles", dict(result.get("_roles") or {}))
+    dict.__setitem__(reading, "_places", dict(result.get("_places") or {}))
+    return reading
 
 
-def no_map(url: Optional[str], why: str, page_no: int = 1, candidates: Optional[List[str]] = None, *,
-           missing: str = "none", read_units: Optional[Iterable[str]] = None) -> Page:
-    """The `Page` for an address no loaded map covers, or several do (`candidates`: their Page IDs). `missing` says
-    why for the advice: `several`, `not_loaded` (its map file could not be downloaded — no advice), `too_new` or
-    `none`."""
-    return Page(_node({
+def no_map(url: Optional[str], why: str, page_no: int = 1, *, page_id: Optional[str] = None,
+           page_key: Optional[str] = None, read_units: Optional[List[str]] = None) -> Reading:
+    """The `Reading` of a page this SDK has no map to read with — its map file was not downloaded, or is newer than
+    this SDK reads."""
+    return Reading(_node({
         "format": FORMAT, "sdk": _sdk_version(), "url": url,
-        "verdict": Verdict.NO_MAP.value, "ok": False, "reasons": [why], "reason_kinds": [],
-        "candidates": list(candidates or []),
-        "page_id": None, "page_key": None,
-        "records": [], "_all_records": [], "lists": [], "single_records": [], "signals": {}, "next_page": None,
-        "map_id": None, "map_role": None,
-        "retry_after": None, "same_page": None, "page_no": page_no, "vendors_seen": [], "challenge_marks": False,
-        "read_without": [], "read_units": None if read_units is None else list(read_units),
-        "advice": advise("no_map", [why], map_missing=missing, candidates=list(candidates or [])),
-        "events": [],
+        "verdict": Verdict.NO_MAP.value, "usable": False, "problems": [Problem(None, Area.RESPONSE, why)],
+        "outside_core": [], "unfixed": [], "page_id": page_id, "page_key": page_key,
+        "rows": [], "_all_rows": [], "lists": [], "single_records": [], "next_page": None,
+        "map_id": None, "map_role": None, "try_browser": False, "retry_after": None,
+        "should_rebuild": False, "rebuild_skip": RebuildSkip(RebuildReason.BLOCKED),
+        "same_page": None, "page_no": page_no, "vendors_seen": [], "challenge_marks": False,
+        "read_without": [], "read_units": None if read_units is None else list(read_units), "events": [],
     }))
 
 
@@ -259,30 +248,30 @@ class LastRebuild:
 
 
 @dataclass(frozen=True)
-class Rebuild:
-    """One rebuild. `status` (`olssigo.RebuildStatus`): `replaced` (now the page's current map), `ready` (passed the
-    check, not adopted: `olssigo.adopt(result)`), `rejected`, `skipped`, `failed` or `pending` (keep `ticket` and ask
-    with `olssigo.rebuild_result(ticket)`). `reason` is an `olssigo.RebuildReason`. `map_id` is the candidate,
-    `key_changes` which list and field keys carry over, `checked` whether it was checked on a captured page,
-    `page_id` the page (None when no map was found), `retry_at` (UTC `datetime`) when a rebuild `skipped` for
-    `interval` or `already_tried` may run again (None: only with `force=True`), and `events` what happened during the
-    call.
+class RebuildResult:
+    """One rebuild (`reading.rebuild()`, `result.adopt()`).
 
-    A rebuild fixes only the units that did not read the captured page; the others stay as they were. `units` says what
-    it did with each (key → `olssigo.RebuildUnit`: `kept` · `repaired` · `unrepaired`) — None when every unit did not
-    read and the map was built anew. `left_out` names the fixes the check did not use (key →
-    `olssigo.LeftOutReason`); those units stay `unrepaired`.
-
-    `resumed` is true when this call submitted nothing and spent no credits: it took up the page's rebuild that was
-    still open (`m.last_rebuild.id`, from any machine) — still `pending`, or done and checked now."""
-    status: str
-    reason: Optional[str] = None
+    - `status` (`RebuildStatus`): `adopted` (the page's map now) · `ready` (passed the check — `result.adopt()`) ·
+      `rejected` · `skipped` (nothing sent) · `failed` · `pending` (being built — the next `rebuild()` of the page takes
+      it up, on any machine, for three days). `reason` (`RebuildReason`) says why it was rejected or skipped.
+    - `reading`: the captured page read with the map in use when the call ended — the new map when adopted, else the
+      current one; None when nothing was captured. So the screen need not be read again.
+    - `charged`: credits were spent by this call (a rebuild submitted — not one taken up, not one already under way).
+    - `key_changes`: which list and field keys carry over; `units`: what it did with each unit (key → `RebuildUnit`:
+      `kept` · `fixed` · `unfixed`) — None when the map was built anew; `left_out`: the fixes the check did not use
+      (key → `LeftOutReason`).
+    - `retry_at` (UTC `datetime`): when a rebuild `skipped` for `interval` or `already_tried` may go (None: only with
+      `force=True`); `resumed`: it took up the page's open rebuild; `map_id` (the candidate) · `previous_map_id` ·
+      `page_id` · `events`; `id`: the rebuild's id (`page.last_rebuild.id` while it is open) — None when nothing was
+      submitted or taken up."""
+    status: RebuildStatus
+    reason: Optional[RebuildReason] = None
+    id: Optional[str] = None
+    reading: Optional[Reading] = field(default=None, compare=False)
+    charged: bool = False
     key_changes: Optional[Dict[str, Any]] = None
     map_id: Optional[str] = None
     previous_map_id: Optional[str] = None
-    ticket: Optional[Dict[str, Any]] = None
-    checked: bool = False
-    measured: Optional[str] = None
     page_id: Optional[str] = None
     retry_at: Optional[datetime] = None
     units: Optional[Dict[str, RebuildUnit]] = None
@@ -290,27 +279,54 @@ class Rebuild:
     resumed: bool = False
     events: Tuple[Any, ...] = ()
     _outcome: Any = field(default=None, repr=False, compare=False)
+    _page: Any = field(default=None, repr=False, compare=False)
+    _screen: Any = field(default=None, repr=False, compare=False)
+
+    def adopt(self) -> "RebuildResult":
+        """Make a `ready` candidate the page's map; returns it `adopted`. A candidate that changed on the server since
+        its check is checked again, and is `rejected` if it fails."""
+        if self._page is None or self._outcome is None or self.status not in (RebuildStatus.READY,
+                                                                              RebuildStatus.ADOPTED):
+            raise ValueError(f"nothing to adopt — the rebuild is {self.status.value!r}")
+        return self._page._adopt(self)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"status": self.status, "reason": self.reason, "page_id": self.page_id, "key_changes": self.key_changes,
-                "events": [e.to_dict() for e in self.events], "map_id": self.map_id,
-                "previous_map_id": self.previous_map_id, "ticket": self.ticket, "checked": self.checked,
-                "measured": self.measured, "retry_at": utc_text(self.retry_at) if self.retry_at else None,
+        return {"status": self.status.value, "reason": self.reason.value if self.reason else None, "id": self.id,
+                "charged": self.charged, "page_id": self.page_id, "key_changes": self.key_changes,
+                "map_id": self.map_id, "previous_map_id": self.previous_map_id,
+                "retry_at": utc_text(self.retry_at) if self.retry_at else None,
                 "units": {k: v.value for k, v in self.units.items()} if self.units is not None else None,
-                "left_out": {k: v.value for k, v in self.left_out.items()}, "resumed": self.resumed}
+                "left_out": {k: v.value for k, v in self.left_out.items()}, "resumed": self.resumed,
+                "events": [e.to_dict() for e in self.events]}
 
     def to_json(self, **kwargs: Any) -> str:
         kwargs.setdefault("ensure_ascii", False)
         return json.dumps(self.to_dict(), **kwargs)
 
 
-def rebuilt(outcome: Any) -> Rebuild:
-    """The `Rebuild` of a `rescan.Outcome`."""
+#: The rebuilding code's words → the public ones.
+_REASON = {"keys_changed": RebuildReason.CORE_LOST}
+_UNIT = {"repaired": RebuildUnit.FIXED, "unrepaired": RebuildUnit.UNFIXED}
+_LEFT = {"keys_lost": LeftOutReason.CORE_LOST}
+
+
+def status_of(word: str) -> RebuildStatus:
+    return RebuildStatus(word)
+
+
+def reason_of(word: Optional[str]) -> Optional[RebuildReason]:
+    return None if word is None else _REASON.get(word) or RebuildReason(word)
+
+
+def rebuilt(outcome: Any, **extra: Any) -> RebuildResult:
+    """The `RebuildResult` of a `rescan.Outcome`."""
     ticket = outcome.ticket.to_dict() if outcome.ticket is not None else None
-    measured = _measured(outcome.map)
-    return Rebuild(status=outcome.status, reason=outcome.reason, key_changes=outcome.key_changes,
-                   map_id=getattr(outcome.map, "id", None),
-                   previous_map_id=outcome.previous_map_id or (ticket or {}).get("map_id"), ticket=ticket,
-                   checked=outcome.checked, measured=measured, page_id=(ticket or {}).get("page_id"),
-                   units=None if outcome.units is None else {k: RebuildUnit(v) for k, v in outcome.units.items()},
-                   left_out={k: LeftOutReason(v) for k, v in outcome.left_out.items()}, _outcome=outcome)
+    return RebuildResult(status=status_of(outcome.status), reason=reason_of(outcome.reason),
+                         id=(ticket or {}).get("id"),
+                         key_changes=outcome.key_changes, map_id=getattr(outcome.map, "id", None),
+                         previous_map_id=outcome.previous_map_id or (ticket or {}).get("map_id"),
+                         page_id=(ticket or {}).get("page_id"),
+                         units=None if outcome.units is None else {k: _UNIT.get(v) or RebuildUnit(v)
+                                                                   for k, v in outcome.units.items()},
+                         left_out={k: _LEFT.get(v) or LeftOutReason(v) for k, v in outcome.left_out.items()},
+                         _outcome=outcome, **extra)

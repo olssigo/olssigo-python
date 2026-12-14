@@ -4,6 +4,8 @@ the map files of the groups asked for); a read never asks the server.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import logging
 import os
 import stat
@@ -17,11 +19,13 @@ import olssigo
 from fake_server import DEFAULT_GROUP, FakeServer, KEY, handle_of, later, past, no_sleep
 from support import PROJECT
 from gathered import gathered
-from olssigo import LogLevel, MemoryCache, Olssigo, PageOptions, settings
+from olssigo import MemoryCache, settings
+from legacy import Kit as Olssigo
 from olssigo.client import urllib_transport
 from world import captured, html_v1, html_v2, map_v1, map_v2
 
 A = "https://board.example/list"
+ELSEWHERE = "https://elsewhere.example/x"
 B = "https://board.example/notice"
 C = "https://city.example/news"
 
@@ -53,39 +57,6 @@ class Case(unittest.TestCase):
         for here, _, names in os.walk(self.folder):
             out += [os.path.join(here, n) for n in names]
         return out
-
-
-class L01SettingsOnly(Case):
-
-    def test_L01_no_group_no_network_no_disk(self) -> None:
-        with self.assertRaises(TypeError):
-            Olssigo(KEY, group="grp_city")                                # type: ignore[call-arg]
-        self.kit(pages=[PageOptions("Notices")], log_level=LogLevel.INFO)
-        self.assertEqual(self.calls(), [])
-        self.assertFalse(os.path.exists(self.folder), "making an Olssigo wrote to disk")
-
-
-class L02MapsLoadsOnce(Case):
-
-    def test_L02_one_list_and_every_current_file_then_reads_are_free(self) -> None:
-        kit = self.kit()
-        lines = kit.maps(group="default")
-        self.assertEqual(self.lists(), 1)
-        self.assertEqual(sorted(self.server.batched),
-                         sorted([self.a["meta"]["cause"]["job_id"], self.b["meta"]["cause"]["job_id"]]),
-                         "every current file — in one batch")
-        self.server.clear()
-        for m in lines:
-            self.assertEqual(kit.read(html_v1(), m.url, map=m).verdict, "ok")
-        self.assertEqual(kit.read(html_v1(), A).verdict, "ok", "by the address — among the pages loaded")
-        self.assertEqual(self.calls(), [], "read() called the server")
-        later(self, settings.SYNC_INTERVAL_SECONDS + 600)
-        kit.read(html_v1(), A)
-        kit.fetch_plan(A)
-        kit.schema(A)
-        kit.map("Notices")
-        kit.options("Events")
-        self.assertEqual(self.calls(), [], "a read five minutes later called the server")
 
 
 class L03Groups(Case):
@@ -290,51 +261,41 @@ class L09Retries(Case):
 class L10Logs(Case):
 
     def test_L10_each_event_at_its_level(self) -> None:
-        self.assertEqual(settings.EVENT_LEVELS["rescan_failed"], "error")
-        self.assertEqual(settings.EVENT_LEVELS["stale"], "warning")
+        self.assertEqual(settings.EVENT_LEVELS["rebuild_failed"], "error")
+        self.assertEqual(settings.EVENT_LEVELS["other_page"], "warning")
         self.assertEqual(settings.EVENT_LEVELS["spare_used"], "info")
         self.assertEqual(set(settings.EVENT_LEVELS), {k.value for k in olssigo.EventKind})
 
-    def test_L10_the_level_filters_and_the_events_are_all_there(self) -> None:
+    def test_L10_each_line_at_its_level_and_the_events_are_all_there(self) -> None:
         self.server.put(A, body=map_v2(), extracted_at="2026-10-01T00:00:00Z")      # a spare: spare_used (info)
-        for level, want in ((LogLevel.WARNING, {"stale"}), (LogLevel.INFO, {"stale", "spare_used"})):
+        for level, want in (("WARNING", {"other_page"}), ("INFO", {"other_page", "spare_used"})):
             with self.subTest(level):
                 self.events.clear()
-                kit = self.kit(log_level=level, cache=MemoryCache(), spares=False)
+                kit = self.kit(cache=MemoryCache(), spares=False)
                 kit.maps(group="default")
-                with self.assertLogs("olssigo", "INFO") as logs:
-                    kit.read(html_v2(), A)                                # stale (no spares tried)
-                    kit.read(html_v2(), A, spares=True)                  # spare_used
-                kinds = {k for k in ("stale", "spare_used") if any(f" {k} " in m for m in logs.output)}
+                with self.assertLogs("olssigo", level) as logs:          # the app's level chooses the lines
+                    kit.read(html_v1(), ELSEWHERE, map=A)                # other_page (warning)
+                    kit.read(html_v2(), A, spares=True)                  # spare_used (info)
+                kinds = {k for k in ("other_page", "spare_used") if any(f" {k} " in m for m in logs.output)}
                 self.assertEqual(kinds, want)
                 self.assertTrue(any("Notices" in m for m in logs.output), "the line names the page (its alias)")
-                self.assertLessEqual({"stale", "spare_used"}, {e.kind for e in self.events},
+                self.assertLessEqual({"other_page", "spare_used"}, {e.kind for e in self.events},
                                      "the calls' events are all there")
 
-    def test_L10_off_is_silent(self) -> None:
-        kit = self.kit(log_level=LogLevel.OFF)
-        kit.maps(group="default")
-        with self.assertNoLogs("olssigo", "DEBUG"):
-            kit.read(html_v2(), A)
-        self.assertIn("stale", [e.kind for e in self.events])
-
-    def test_L10_a_handler_only_without_the_apps(self) -> None:
+    def test_L10_the_sdk_sets_no_logging_up(self) -> None:
         logger, root = logging.getLogger("olssigo"), logging.getLogger()
         saved = (logger.handlers[:], root.handlers[:], logger.level, logger.propagate)
         self.addCleanup(lambda: (setattr(logger, "handlers", saved[0]), setattr(root, "handlers", saved[1]),
                                  logger.setLevel(saved[2]), setattr(logger, "propagate", saved[3])))
         logger.handlers, root.handlers = [], []
-        kit = self.kit(log_level=LogLevel.INFO)
+        logger.setLevel(logging.NOTSET)
+        kit = self.kit()
         kit.maps(group="default")
-        kit.read(html_v2(), A)
-        kit.read(html_v2(), A)
-        self.assertEqual(len(logger.handlers), 1, "one handler for a script without logging")
-        logger.handlers = []
-        root.handlers = [logging.NullHandler()]                            # the app set logging up
-        other = self.kit(log_level=LogLevel.INFO, cache=MemoryCache())
-        other.maps(group="default")
-        other.read(html_v2(), A)
-        self.assertEqual(logger.handlers, [], "the SDK added a handler next to the app's")
+        with contextlib.redirect_stderr(io.StringIO()):                  # Python's last-resort handler prints it
+            kit.read(html_v1(), ELSEWHERE, map=A)
+        self.assertEqual((logger.handlers, root.handlers, logger.level), ([], [], logging.NOTSET),
+                         "no handler, no level: what shows is the app's")
+        self.assertIn("other_page", [e.kind for e in self.events])
 
 
 class L11EventsSayThePage(Case):
@@ -348,32 +309,18 @@ class L11EventsSayThePage(Case):
         result = kit.rebuild(captured(html_v2(), url=A))
         self.assertEqual(result.page_id, page_id)
         self.assertEqual(result.to_dict()["page_id"], page_id)
-        mine = [e for e in self.events if e.kind in ("stale", "rescan_submitted", "map_replaced")]
-        self.assertEqual({e.kind for e in mine}, {"stale", "rescan_submitted", "map_replaced"})
+        kit.read(html_v1(), ELSEWHERE, map=A)
+        mine = [e for e in self.events if e.kind in ("other_page", "rebuild_submitted", "map_adopted")]
+        self.assertEqual({e.kind for e in mine}, {"other_page", "rebuild_submitted", "map_adopted"})
         for e in mine:
             self.assertEqual((e.page_id, e.alias), (page_id, "Notices"), e.kind)
             self.assertEqual((e.to_dict()["page_id"], e.to_dict()["alias"]), (page_id, "Notices"))
 
     def test_L11_a_map_file_has_no_page(self) -> None:
         kit = self.kit()
-        kit.read(html_v2(), A, map=map_v1())
-        (stale,) = [e for e in self.events if e.kind == "stale"]
-        self.assertEqual((stale.page_id, stale.alias), (None, None))
-
-
-class L12UnmatchedPageOptions(Case):
-
-    def test_L12_not_for_a_group(self) -> None:
-        """A group holds only some pages, so loading groups never warns — an alias may be in another one."""
-        self.server.add_group("grp_a", "A")
-        self.server.move(handle_of(A), "grp_a")
-        kit = self.kit(pages=[PageOptions("Events"), PageOptions("Nowhere")])
-        with self.assertLogs("olssigo", "WARNING") as logs:
-            kit.maps(group="grp_a")
-            later(self, past())
-            kit.maps(group="default")
-            logging.getLogger("olssigo").warning("end")
-        self.assertEqual([m for m in logs.output if "PageOptions" in m], [])
+        kit.read(html_v1(), ELSEWHERE, map=map_v1())
+        (other,) = [e for e in self.events if e.kind == "other_page"]
+        self.assertEqual((other.page_id, other.alias), (None, None))
 
 
 class L13Docs(unittest.TestCase):
@@ -391,7 +338,7 @@ class L13Docs(unittest.TestCase):
                 self.assertNotRegex(text, r"Olssigo\([^)]*\bgroup=")
         with open(os.path.join(root, "README.md"), encoding="utf-8") as handle:
             readme = handle.read()
-        self.assertIn("## Requests to the server", readme)
+        self.assertIn("| Requests to Olssigo |", readme)
         self.assertIn("~/.olssigo", readme)
 
 

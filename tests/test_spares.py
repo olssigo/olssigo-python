@@ -10,7 +10,8 @@ from unittest import mock
 
 from fake_server import FakeServer, KEY, later, past, no_sleep
 from gathered import gathered
-from olssigo import Olssigo, PageOptions, Verdict, errors, settings
+from olssigo import Verdict
+from legacy import Kit as Olssigo
 from test_units import MAIN, SELLER, SIDE, URL as SHOP, shop_html, shop_map
 from world import URL, html_v1, html_v2, map_v1, map_v2
 
@@ -129,14 +130,8 @@ class K09NewerMap(Case):
         self.server.clear()
         res = kit.read(html_v2(), URL)
         self.assertEqual((res.verdict, res.map_role), ("stale", "current"))
-        self.assertIn("stale", self.kinds())
+        self.assertNotIn("spare_used", self.kinds())
         self.assertEqual(self.server.seen(), [], "stale asks nothing — what next is the script's call")
-
-    def test_K09_raise_on_stale_gives_map_stale(self) -> None:
-        self.server.put(URL, body=map_v1(), extracted_at="2026-11-01T00:00:00Z")
-        with self.assertRaises(errors.MapStale) as caught:
-            self.kit(raise_on=("stale",)).read(html_v2(), URL)
-        self.assertEqual(caught.exception.result.map_role, "current")
 
     def test_K09_not_stale_means_no_spare(self) -> None:
         self.server.put(URL, body=map_v2(), extracted_at="2026-11-01T00:00:00Z")
@@ -180,7 +175,6 @@ class K10Remember(Case):
         self.assertEqual((res.map_id, res.map_role), (current["meta"]["id"], "current"))
 
 
-
 class K11ReadSomeUnits(Case):
     """`read(units=…)` with loaded maps: a spare is used only when it has every chosen unit, `PageOptions.units`
     gives the page's choice, and the map cut to the chosen units is made once and never mixed up."""
@@ -207,7 +201,7 @@ class K11ReadSomeUnits(Case):
         kit = self.kit()
         res = kit.read(shop_html(), SHOP, units=[MAIN], rendered=True)
         self.assertEqual((res.verdict, res.map_role, res.map_id), (Verdict.OK, "spare", full["meta"]["id"]))
-        self.assertEqual([u.list_key for u in res.units], [MAIN])
+        self.assertEqual([u.key for u in res.units], [MAIN])
         self.assertIn("spare_used", self.kinds())
 
     def test_K11_a_spare_without_a_chosen_unit_is_skipped(self) -> None:
@@ -219,31 +213,6 @@ class K11ReadSomeUnits(Case):
         self.assertNotIn("spare_used", self.kinds(), "nothing else is read in its place")
         ok = kit.read(shop_html(), SHOP, units=[SIDE, SELLER], rendered=True)
         self.assertEqual((ok.verdict, ok.map_role), (Verdict.OK, "current"), "the current map fits these")
-
-    def test_K11_plain_html_on_the_spare_path_asks_the_whole_map_too(self) -> None:
-        """MAIN's markup changed (plain HTML), the other units have records. The current map and a spare both miss
-        MAIN: the page is `stale` · `rescan`, not `needs_browser`."""
-        html = shop_html().replace('class="item"', 'class="row"')
-        nope = shop_map()
-        nope["extract"]["lists"][0]["sets"][0]["record_selector"] = "li.nope"
-        self.put_shop(nope, 2)
-        current = self.put_shop(shop_map(), 3)
-        kit = self.kit()
-        res = kit.read(html, SHOP, units=[MAIN])
-        self.assertEqual((res.verdict, res.advice[0].kind, res.map_id),
-                         (Verdict.STALE, "rescan", current["meta"]["id"]))
-
-    def test_K11_plain_html_a_current_map_too_new_reads_with_a_spare_that_misses(self) -> None:
-        """The current map is newer than this SDK reads, so the spare reads the page even though MAIN misses: still
-        `stale` · `rescan` while the other units have records."""
-        html = shop_html().replace('class="item"', 'class="row"')
-        spare = self.put_shop(shop_map(), 1)
-        newer = shop_map()
-        newer["meta"]["version"] = settings.MAP_VERSION_MAX + 1
-        self.put_shop(newer, 2)
-        res = self.kit().read(html, SHOP, units=[MAIN])
-        self.assertEqual((res.verdict, res.advice[0].kind, res.map_role, res.map_id),
-                         (Verdict.STALE, "rescan", "spare", spare["meta"]["id"]))
 
     def test_K11_plain_html_a_spare_that_fits_the_chosen_unit_reads_it(self) -> None:
         html = shop_html().replace('class="item"', 'class="row"')
@@ -260,16 +229,6 @@ class K11ReadSomeUnits(Case):
         with self.assertRaisesRegex(ValueError, "is not a unit this map reads"):
             self.kit().read(shop_html(), SHOP, units=[MAIN])
 
-    def test_K11_page_options_and_the_call(self) -> None:
-        self.put_shop(shop_map(), 1, alias="Shop")
-        kit = self.kit(pages=[PageOptions("Shop", units=[SIDE])])
-        self.assertEqual(kit.maps(group="default")[0].options.units, (SIDE,))
-        self.assertEqual([u.list_key for u in kit.read(shop_html(), map="Shop").units], [SIDE])
-        self.assertEqual([u.list_key for u in kit.read(shop_html(), map="Shop", units=[MAIN]).units], [MAIN],
-                         "the call's own argument wins")
-        with self.assertRaisesRegex(ValueError, "units is empty"):
-            PageOptions("Shop", units=[])
-
     def test_K11_choices_in_turn_are_not_mixed(self) -> None:
         self.put_shop(shop_map(), 1)
         kit = self.kit()
@@ -278,7 +237,7 @@ class K11ReadSomeUnits(Case):
         for units, pagination, want in turns:
             with self.subTest(units=units, pagination=pagination):
                 res = kit.read(shop_html(), SHOP, units=units, pagination=pagination)
-                self.assertEqual([u.list_key for u in res.units], want)
+                self.assertEqual([u.key for u in res.units], want)
         cut = kit._maps.kit().cut
         self.assertEqual(len(cut), 4, "one copy per (map, pagers, keys) — the keys in any order")
 
@@ -291,7 +250,7 @@ class K11ReadSomeUnits(Case):
         def run(n: int) -> None:
             for i in range(30):
                 units = choices[(n + i) % len(choices)]
-                got = [u.list_key for u in kit.read(shop_html(), SHOP, units=units).units]
+                got = [u.key for u in kit.read(shop_html(), SHOP, units=units).units]
                 if got != (units and [k for k in (MAIN, SIDE, SELLER) if k in units] or [MAIN, SIDE, SELLER]):
                     wrong.append((units, got))
         threads = [threading.Thread(target=run, args=(n,)) for n in range(8)]

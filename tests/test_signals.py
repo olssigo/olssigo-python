@@ -87,7 +87,7 @@ class Signals(unittest.TestCase):
         self.assertNotIn("text_2", read(board_html(), m, URL).lists[0].signals["fields"])
 
     def test_nothing_read_says_nothing_now(self) -> None:
-        res = read(board_html(rows=0), board_map(), URL, check=False)
+        res = read(board_html(rows=0), board_map(), URL)
         sig = res.lists[0].signals
         self.assertEqual(sig["records"]["now"], 0)
         self.assertIsNone(sig["fields"]["text_2"]["fill_now"])
@@ -98,7 +98,7 @@ class Signals(unittest.TestCase):
         from support import sample_map
         m = sample_map("detail")
         rec = m["extract"]["records"][0]
-        res = read("<html><body></body></html>", m, m["page"]["url"], check=False, rendered=True)
+        res = read("<html><body></body></html>", m, m["page"]["url"], rendered=True)
         self.assertIn("signals", res.to_dict()["records"][0])
         self.assertEqual(set(res.records[0].signals["fields"]), {f["key"] for f in rec["fields"] if not f.get("off")})
 
