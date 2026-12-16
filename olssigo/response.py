@@ -38,8 +38,11 @@ def map_address(map_key: Optional[str], map_url: Optional[str]) -> Optional[str]
 
 def moved(url: Optional[str], final_url: Optional[str], map_key: Optional[str],
           map_url: Optional[str] = None) -> bool:
-    """Redirected to an address that fits neither the requested one nor the map's page."""
+    """Redirected to an address that fits neither the requested one nor the map's page. A browser's own address
+    (`about:blank`, `chrome-error://`) is not a web address it was sent to — unknown."""
     mine = map_address(map_key, map_url)
     if not final_url or not url or mine is None or page_base(url) is None:
         return False                                   # unknown, so whether it was redirected away is unknown too
+    if not final_url.lower().startswith(("http://", "https://")):
+        return False
     return not fits(url, final_url) and not fits(mine, final_url)

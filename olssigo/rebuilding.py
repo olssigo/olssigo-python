@@ -270,14 +270,17 @@ class _Rebuilds:
     def _finished(self, outcome: Outcome) -> Outcome:
         """Drop the kept screen of a rebuild that is over — anything but `ready` (waits for an adopt) and `pending` —
         and close the page's rebuild when nothing is left to resume: `adopted`, `failed` (the job failed, or the
-        server no longer has it) and `rejected` by the check (declined). A `ready` candidate, and one `rejected` for
-        `keys_changed` · `candidate_changed` · `sdk_too_old`, stay open: the next `rebuild` gives the same answer
-        without credits."""
+        server no longer has it) and `rejected` by the check or for a lost core key (declined). A `ready` candidate
+        stays open with the time it was first answered — taken up again only `RebuildRules.every` later. One
+        `rejected` for `candidate_changed` · `sdk_too_old` stays open: another moment or SDK may answer otherwise."""
         if outcome.status not in ("ready", "pending"):
             with self._rescan_lock:
                 self._screens.pop(outcome.ticket.id, None)
-        if outcome.status in ("adopted", "failed") or (outcome.status == "rejected" and outcome.reason == "check"):
+        if outcome.status in ("adopted", "failed") or (outcome.status == "rejected"
+                                                       and outcome.reason in ("check", "core_lost")):
             self.close(outcome.ticket)
+        elif outcome.status == "ready" and outcome.ticket.page_key:
+            self._maps.answer_rebuild(outcome.ticket.page_key, outcome.ticket.id, utc_text(utc_now()))
         return outcome
 
     def close(self, ticket: Ticket) -> None:
@@ -448,6 +451,7 @@ class _Rebuilds:
         if adopting == "if_core_kept" and changes is not None and not keys_kept(changes, _core(adopting)):
             client._event("rebuild_rejected", ticket.map_id, ("a core key does not carry over — not adopted",),
                           data={"reason": "core_lost", "key_changes": changes, "candidate_map_id": candidate.id})
+            self._decline(ticket)
             return Outcome("rejected", reason="core_lost", checked=True, **base)
         return Outcome("ready", checked=True, **base)
 

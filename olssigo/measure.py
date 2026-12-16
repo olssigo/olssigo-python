@@ -7,8 +7,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from collections import Counter
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from olssigo.dom import Element, Text
 from olssigo.text import WHITESPACE, collapse
@@ -31,10 +30,13 @@ def _median(values: List[float]) -> float:
     return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
 
 
-def value_shape(values: Iterable[str]) -> Optional[Dict[str, str]]:
-    """`{digits: none|some|most, length: short|mid|long}` of a field's values, or None with too few values."""
-    lengths: List[float] = []
-    digits: List[float] = []
+_DIGITS = ("none", "some", "most")
+_LENGTHS = ("short", "mid", "long")
+
+
+def _measured(values: Iterable[str]) -> List[Tuple[float, float]]:
+    """(digit share, length) of each value — blank values are not values."""
+    out: List[Tuple[float, float]] = []
     for value in values:
         if not isinstance(value, str):
             continue
@@ -42,16 +44,33 @@ def value_shape(values: Iterable[str]) -> Optional[Dict[str, str]]:
         if not text:
             continue
         chars = [c for c in text if c not in _WS]
-        lengths.append(len(chars))
-        digits.append(sum(1 for c in chars if c.isdecimal()) / len(chars))
-    if len(lengths) < MIN_VALUES:
-        return None
-    d = _median(digits)
-    n = _median(lengths)
+        out.append((sum(1 for c in chars if c.isdecimal()) / len(chars), len(chars)))
+    return out
+
+
+def _step(digits: float, length: float) -> Dict[str, str]:
     return {
-        "digits": "none" if d == 0 else "most" if d >= DIGITS_MOST_MIN else "some",
-        "length": "short" if n <= LENGTH_SHORT_MAX else "mid" if n <= LENGTH_MID_MAX else "long",
+        "digits": "none" if digits == 0 else "most" if digits >= DIGITS_MOST_MIN else "some",
+        "length": "short" if length <= LENGTH_SHORT_MAX else "mid" if length <= LENGTH_MID_MAX else "long",
     }
+
+
+def value_shape(values: Iterable[str]) -> Optional[Dict[str, str]]:
+    """`{digits: none|some|most, length: short|mid|long}` of a field's values, or None with too few values."""
+    measured = _measured(values)
+    if len(measured) < MIN_VALUES:
+        return None
+    return _step(_median([d for d, _n in measured]), _median([n for _d, n in measured]))
+
+
+def value_steps(values: Iterable[str]) -> Optional[List[Dict[str, str]]]:
+    """The different steps the values take one by one (in step order), or None with too few values."""
+    measured = _measured(values)
+    if len(measured) < MIN_VALUES:
+        return None
+    steps = {(s["digits"], s["length"]) for s in (_step(d, n) for d, n in measured)}
+    return [{"digits": d, "length": n}
+            for d, n in sorted(steps, key=lambda s: (_DIGITS.index(s[0]), _LENGTHS.index(s[1])))]
 
 
 # ── text hashes ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -157,11 +176,8 @@ def shape_hash(root: Element) -> str:
     return _h12("|".join(shape_tokens(root)))
 
 
-def majority_hash(roots: Sequence[Element]) -> Optional[str]:
-    """The most common shape of several roots; on a tie the first root's (document order)."""
+def shape_hashes(roots: Sequence[Element]) -> Optional[List[str]]:
+    """The different shapes of several roots, in the order they first come; None without roots."""
     if not roots:
         return None
-    hashes = [shape_hash(r) for r in roots]
-    counts = Counter(hashes)
-    best = max(counts.values())
-    return next(h for h in hashes if counts[h] == best)
+    return list(dict.fromkeys(shape_hash(r) for r in roots))

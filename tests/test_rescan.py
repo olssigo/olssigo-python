@@ -218,23 +218,44 @@ class K34Resume(Case):
         self.assertEqual(browser.captures, 1, "captured once, for the check")
         self.assertEqual(self.submits(), 1)
 
-    def test_K34_ready_stays_open_until_it_expires(self) -> None:
+    def test_K34_a_ready_answer_waits_the_interval(self) -> None:
+        """A `ready` candidate (`Adopt.NEVER`) is yours to adopt: taken up again it gives the same answer, so the next
+        `rebuild()` waits `RebuildRules.every` from the first answer — in any process sharing the cache folder."""
         rid = self.open_one()
         self.server.finish_rescan(rid, map_v2())
-        kit = self.kit()
-        for _ in range(2):
-            result = kit.rebuild(captured(html_v2()))
-            self.assertEqual((result.status, result.resumed), ("ready", True), "the same answer, no credits")
+        result = self.kit().rebuild(captured(html_v2()))
+        self.assertEqual((result.status, result.resumed), ("ready", True))
+        asked = self.states(rid)
+        for kit in (self.kit(), self.kit()):
+            held = kit.rebuild(NoBrowser())
+            self.assertEqual((held.status, held.reason, held.resumed), ("skipped", RebuildReason.INTERVAL, False))
+            self.assertIsNotNone(held.retry_at)
+            reading = kit.read(html_v2(), URL)
+            self.assertEqual(reading.rebuild_skip.reason, RebuildReason.INTERVAL)
+        self.assertEqual(self.states(rid), asked, "not asked while it waits")
         self.assertEqual(self.submits(), 1)
-        self.server.expire_rescan(rid)
-        held = kit.rebuild(NoBrowser())
-        self.assertEqual((held.status, held.reason, held.resumed), ("skipped", RebuildReason.INTERVAL, False))
-        self.assertEqual(self.states(rid), 3, "asked once more: 404 closes it")
-        self.assertEqual(kit.rebuild(NoBrowser()).reason, RebuildReason.INTERVAL)
-        self.assertEqual(self.states(rid), 3, "closed — not asked again")
+        adopting = self.kit(auto_replace=AutoReplace.ALWAYS).rebuild(captured(html_v2()))
+        self.assertEqual((adopting.status, adopting.resumed), ("adopted", True), "rules that adopt take it up now")
+
+    def test_K34_a_ready_answer_without_an_interval(self) -> None:
+        rid = self.open_one()
+        self.server.finish_rescan(rid, map_v2())
         anytime = self.kit(rebuild_every=None)
-        self.assertEqual((anytime.rebuild(captured(html_v2())).status, self.submits()), ("pending", 2),
-                         "past the interval, a new submit")
+        for _ in range(2):
+            self.assertEqual(anytime.rebuild(captured(html_v2())).status, "ready", "no interval — taken up each time")
+        self.assertEqual(self.submits(), 1)
+
+    def test_K34_a_lost_core_key_closes(self) -> None:
+        """`rejected` for `core_lost` is declined and closed — taken up again it would be rejected again."""
+        rid = self.open_one()
+        self.server.finish_rescan(rid, map_v3())
+        kit = self.kit(auto_replace=AutoReplace.SAME_KEYS)
+        result = kit.rebuild(captured(html_v2()))
+        self.assertEqual((result.status, result.reason, result.resumed), ("rejected", RebuildReason.CORE_LOST, True))
+        self.assertEqual(len(self.server.declined()), 1)
+        before = len(self.server.seen())
+        self.assertEqual(kit.rebuild(NoBrowser()).reason, RebuildReason.INTERVAL)
+        self.assertEqual(len(self.server.seen()), before, "closed: no request at all")
 
     def test_K34_a_rejected_check_closes(self) -> None:
         rid = self.open_one()

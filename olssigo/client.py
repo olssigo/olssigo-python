@@ -23,7 +23,7 @@ import urllib.parse
 
 from olssigo import settings
 from olssigo.cache import DiskCache
-from olssigo.clock import utc_now, utc_text
+from olssigo.clock import parse_utc, utc_now, utc_text
 from olssigo.constants import Adopt, MapRole, RebuildReason, RebuildStatus, Verdict
 from olssigo.errors import NoCredits, RevertRefused, ServerUnavailable
 from olssigo.events import Event
@@ -453,6 +453,11 @@ class Olssigo:
         rebuilds = self._maps.last_rebuild if fresh else self._maps.loaded_rebuild
         last = rebuilds(page.page_key) if page.page_key else None
         if isinstance(last, Mapping) and isinstance(last.get("id"), str) and last.get("id") and not last.get("closed"):
+            answered = parse_utc(last.get("answered_at"))
+            if not force and answered is not None and plan.every_seconds is not None and plan.adopt is Adopt.NEVER:
+                again_at = answered + timedelta(seconds=plan.every_seconds)
+                if utc_now() < again_at:               # taken up again it gives the same candidate to adopt
+                    return RebuildSkip(RebuildReason.INTERVAL, again_at)
             return None                                # the open rebuild is taken up — no credits
         if not force:
             until = self._not_before(the_map, plan.every_seconds, fresh=fresh)

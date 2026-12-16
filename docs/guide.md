@@ -292,12 +292,11 @@ later):
 | `RECORD_MATCHED_MANY` | `record matched N` | `stale` | records — → places found |
 | `EVERY_FIELD_EMPTY` | `every field empty` | `stale` | field — records found, no field has a value |
 | `FIELDS_EMPTY` | `N of M fields empty` | `stale` | field — fields judged → empty |
-| `STRUCTURE_CHANGED` | `structure changed` | `stale` | records — the rows are built differently, and there are fewer |
 | `FEWER_RECORDS` | `records A -> B` | `degraded` | records — scan's records → now |
-| `MORE_RECORDS` | `more records A -> B` | `degraded` | records — scan's records → now |
+| `MORE_RECORDS` | `more records A -> B` | `degraded` | records — scan's records → now, and no record is built as at the scan |
 | `FIELD_MISS` | `field K miss …` | `degraded` | field — share empty at the scan → now |
-| `FIELD_SHAPE` | `field K shape changed` | `degraded` | field — values look different (numbers for text, much longer or shorter) |
-| `FIELD_SAME` | `field K same in all rows` | `degraded` | field — a field that varied has one value in every row |
+| `FIELD_SHAPE` | `field K shape changed` | `degraded` | field — every value looks different (numbers for text, much longer or shorter); one value still like the scan's is enough to pass |
+| `FIELD_SAME` | `field K same in all rows` | `degraded` | field — a field that varied has one value in every row, and its values no longer look as at the scan (or that is unknown) |
 | `TEXT_CHANGED` | `header K changed` · `label …` · `heading …` · `action …` | `degraded` | header · label (with `field`) · heading · action |
 | `RENDERING_CHANGED` | `rendering changed` | `degraded` | rendering — drawn by scripts at the scan (0 · 1) → now |
 | `PAGER_GONE` | `pager gone` | `degraded` | pager — the links to the next pages are not found |
@@ -308,7 +307,7 @@ later):
 | `PAGE_SHRANK` | `page elements X -> Y` | `blocked` | response — the scan's elements → now: another screen came |
 | `PAGE_SMALLER_THAN_RECORDS` | `page elements Y < records N` | `blocked` | response — the scan's records → the page's elements |
 
-What the kinds can and cannot tell you. Records found but read wrong (`STRUCTURE_CHANGED` · `FIELDS_EMPTY` ·
+What the kinds can and cannot tell you. Records found but read wrong (`FIELDS_EMPTY` ·
 `EVERY_FIELD_EMPTY` · `RECORD_MATCHED_MANY`) means the map's selectors are off. Nothing found (`NO_LISTS` ·
 `NO_RECORDS` · `RECORD_NOT_FOUND`) means the site changed, or that part is not on the page right now, or it was not
 drawn yet (it loads on scroll, or late) — the kinds alone cannot tell these three apart.
@@ -498,9 +497,9 @@ it is the screen the rebuilt map is checked on.
 | `status` · `reason` | What happened | Credits | Next |
 |---|---|---|---|
 | `adopted` | the rebuilt map passed the check and is the page's map now | spent | `result.reading` is read with it |
-| `ready` | it passed the check and was not adopted (`Adopt.NEVER`) | spent | look at `result.units` and `result.key_changes`, then `result.adopt()`. Left, the next `rebuild()` gives it again for three days, with no credits |
+| `ready` | it passed the check and was not adopted (`Adopt.NEVER`) | spent | look at `result.units` and `result.key_changes`, then `result.adopt()`. Left, a `rebuild()` takes it up again only `every` after it was first answered (none with `every=None`; at once if your rules now adopt), with no credits |
 | `rejected` · `check` | it does not read the screen you captured | spent | rescan in the extension — the server will not rebuild this same screen for a while |
-| `rejected` · `core_lost` | `Adopt.IF_CORE_KEPT`, and a core field key (no core: any field key), a list or a record would be lost — the page keeps its map | spent | `result.key_changes` says which; a person decides — rescan, or adopt by hand with another rule |
+| `rejected` · `core_lost` | `Adopt.IF_CORE_KEPT`, and a core field key (no core: any field key), a list or a record would be lost — the page keeps its map, the rebuild is declined | spent | `result.key_changes` says which; a person decides — rescan in the extension. The server will not rebuild this same screen for a while |
 | `rejected` · `candidate_changed` | the map was edited in the extension between the check and the adopt, twice | spent | rebuild again later |
 | `rejected` · `sdk_too_old` | the rebuilt map is newer than this SDK reads — left on the server | spent | `pip install -U olssigo` |
 | `failed` | the server could not rebuild it (`failed` · `expired`) | the failure cost | rescan in the extension |
@@ -569,7 +568,7 @@ of sending again, spends nothing, and sets `result.resumed` (event `rebuild_resu
 | The open rebuild | `rebuild()` gives |
 |---|---|
 | still running | `pending` again — nothing captured |
-| done, for the map the page has | the rebuilt map, checked on the page as it is now (captured only then) and adopted per `adopt` |
+| done, for the map the page has | the rebuilt map, checked on the page as it is now (captured only then) and adopted per `adopt` — once it was `ready`, only `every` later |
 | done, but the captured page is a block screen, another status or another page | `skipped` (`blocked` · `status` · `other_page`), left open |
 | failed | `failed`, once |
 | expired (three days), declined, or made for a map the page no longer has | closed — the call goes on as usual |

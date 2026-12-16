@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.2
+
+- Lists that mix rows of different builds — pinned notices among numbered posts, rows with and without an attachment
+  icon — no longer read as broken when the mix changes:
+  - `structure changed` is gone (`ProblemKind.STRUCTURE_CHANGED` too). The rows' build alone says nothing a field
+    check would not; a field that reads the wrong thing is still caught by its own checks.
+  - `field K shape changed` needs every value to look different from the scan, not the middle value — a number column
+    with more "Notice" rows than numbers still reads numbers.
+  - `field K same in all rows` does not count when the values still look as at the scan — every post of the day can
+    share a date or a department.
+  - `more records A -> B` needs no record to be built as at the scan.
+- A rebuild `rejected` for `core_lost` is declined and closed, as one rejected by the check — the next `rebuild()`
+  no longer takes it up to reject it again.
+- A `ready` rebuild (`Adopt.NEVER`) is taken up again only `RebuildRules.every` after it was first answered (at once
+  with `every=None`, or when your rules now adopt) — reads in between show `rebuild_skip` `interval`.
+- A browser address that is not a web address (`about:blank`, `chrome-error://…`) as `final_url` is unknown, not
+  `moved`.
+
 ## 0.5.1
 
 - Log lines no longer start with `olssigo:` — the logger's name (`olssigo`) already says it, so a format with

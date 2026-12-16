@@ -190,7 +190,8 @@ def _merge(mine: Dict[str, Any], theirs: Mapping[str, Any]) -> None:
 def _keep_rebuild(old: Optional[Mapping[str, Any]], new: Mapping[str, Any]) -> Dict[str, Any]:
     """`new` with the later `last_rebuild` of the two — a rebuild this machine just submitted is not undone by a line
     the server sent before it heard of it, or by another process's older copy. Its `closed` mark (this cache folder
-    will not resume that rebuild) stays while the id is the same — on either side — and a new id opens it again."""
+    will not resume that rebuild) and `answered_at` (when it first gave a candidate to adopt — the earliest) stay
+    while the id is the same — on either side — and a new id opens it again."""
     out = dict(new)
     before = (old or {}).get("last_rebuild")
     after = new.get("last_rebuild")
@@ -201,8 +202,12 @@ def _keep_rebuild(old: Optional[Mapping[str, Any]], new: Mapping[str, Any]) -> D
         return out
     kept = copy.deepcopy(dict(kept))
     rid = kept.get("id")
-    if rid and any(isinstance(x, Mapping) and x.get("id") == rid and x.get("closed") for x in (before, after)):
+    same = [x for x in (before, after) if rid and isinstance(x, Mapping) and x.get("id") == rid]
+    if any(x.get("closed") for x in same):
         kept["closed"] = True
+    answered = [x["answered_at"] for x in same if isinstance(x.get("answered_at"), str)]
+    if answered:
+        kept["answered_at"] = min(answered)            # the same UTC `…Z` form — the earliest sorts first
     out["last_rebuild"] = kept
     return out
 
@@ -806,6 +811,16 @@ class _Maps:
                 return dict(line, last_rebuild=dict(last, closed=True))
             return line
         self._touch(page_key, close)
+
+    def answer_rebuild(self, page_key: Optional[str], rescan_id: str, at: str) -> None:
+        """Write that the page's rebuild `rescan_id` gave a candidate to adopt at `at` (UTC `…Z`) — the first time
+        only. Taking it up again waits `RebuildRules.every` from then, in any process sharing the cache folder."""
+        def answer(line: Dict[str, Any]) -> Dict[str, Any]:
+            last = line.get("last_rebuild")
+            if isinstance(last, Mapping) and last.get("id") == rescan_id and not last.get("answered_at"):
+                return dict(line, last_rebuild=dict(last, answered_at=at))
+            return line
+        self._touch(page_key, answer)
 
     def _touch(self, page_key: Optional[str], change: Callable[[Dict[str, Any]], Dict[str, Any]]) -> None:
         """Change one page's line in the cache folder and this process's snapshot."""

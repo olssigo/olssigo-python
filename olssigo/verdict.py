@@ -21,7 +21,7 @@ KEY_CHARS = 40
 
 #: Problems about the list itself: they count whatever the core says.
 ALWAYS = frozenset({K.NO_LISTS, K.NO_RECORDS, K.RECORD_NOT_FOUND, K.RECORD_MATCHED_MANY, K.EVERY_FIELD_EMPTY,
-                    K.STRUCTURE_CHANGED, K.FEWER_RECORDS, K.MORE_RECORDS})
+                    K.FEWER_RECORDS, K.MORE_RECORDS})
 #: The areas `core=` may name — the others always count.
 CORE_AREAS = frozenset({A.LABEL, A.HEADER, A.HEADING, A.ACTION, A.PAGER, A.RENDERING})
 
@@ -145,6 +145,15 @@ def _key(k: str) -> str:
 _JUMPS = {("digits", "none", "most"), ("digits", "most", "none"), ("length", "short", "long"), ("length", "long", "short")}  # noqa: E501
 
 
+def _shape_moved(was: Any, now: Any) -> Optional[bool]:
+    """Whether every value's step is now far from the scan's shape — one value still near it means the field still
+    reads what it did (a pinned notice among numbered posts is not a broken field). None when either side is unknown."""
+    if not isinstance(was, Mapping) or not isinstance(now, list) or not now:
+        return None
+    return all(isinstance(step, Mapping) and any((part, was.get(part), step.get(part)) in _JUMPS
+                                                 for part in ("digits", "length")) for step in now)
+
+
 def _rate(b: Mapping[str, Any]) -> Optional[float]:
     v = _num(b.get("value_rate"))
     return v if v is not None else _num(b.get("match_rate"))
@@ -247,11 +256,8 @@ def judge(baseline: Mapping[str, Any], observed: Mapping[str, Any], before: Mapp
         stale.append(every)
     b_count = _num(baseline.get("match_count" if single else "record_count"))
     o_count = _num(observed.get("match_count" if single else "record_count"))
-    b_hash, o_hash = baseline.get("structure_hash"), observed.get("structure_hash")
-    shape_changed = isinstance(b_hash, str) and isinstance(o_hash, str) and b_hash != o_hash
-    if not single and shape_changed and b_count is not None and o_count is not None and o_count < b_count:
-        stale.append(_p(K.STRUCTURE_CHANGED, A.RECORDS, "structure changed", before=int(b_count),
-                        now=int(o_count)))
+    b_hash, o_hashes = baseline.get("structure_hash"), observed.get("structure_hashes")
+    shape_gone = isinstance(b_hash, str) and isinstance(o_hashes, list) and bool(o_hashes) and b_hash not in o_hashes
 
     # degraded
     if counts_records and not single and b_count and o_count is not None and o_count > 0:
@@ -259,7 +265,7 @@ def judge(baseline: Mapping[str, Any], observed: Mapping[str, Any], before: Mapp
         if ratio < thresholds["record_ratio_low"]:
             degraded.append(_p(K.FEWER_RECORDS, A.RECORDS, f"records {int(b_count)} -> {int(o_count)}",
                                before=int(b_count), now=int(o_count)))
-        if shape_changed and ratio > thresholds["record_ratio_high"]:
+        if shape_gone and ratio > thresholds["record_ratio_high"]:
             degraded.append(_p(K.MORE_RECORDS, A.RECORDS, f"more records {int(b_count)} -> {int(o_count)}",
                                before=int(b_count), now=int(o_count)))
     shapes = observed.get("shapes") or {}
@@ -272,11 +278,10 @@ def judge(baseline: Mapping[str, Any], observed: Mapping[str, Any], before: Mapp
         if field_emptied(rate, miss, None if single else _num(observed.get("row_count")), thresholds):
             degraded.append(_p(K.FIELD_MISS, A.FIELD, f"field {_key(k)} miss {miss:.2f}", field=k,
                                before=round(1 - rate, 4) if rate is not None else None, now=miss))
-        was, now = b.get("shape"), shapes.get(k)
-        if isinstance(was, Mapping) and isinstance(now, Mapping):
-            if any((part, was.get(part), now.get(part)) in _JUMPS for part in ("digits", "length")):
-                degraded.append(_p(K.FIELD_SHAPE, A.FIELD, f"field {_key(k)} shape changed", field=k))
-        if b.get("same_in_all") is False and same.get(k) is True:
+        moved = _shape_moved(b.get("shape"), shapes.get(k))
+        if moved:
+            degraded.append(_p(K.FIELD_SHAPE, A.FIELD, f"field {_key(k)} shape changed", field=k))
+        if b.get("same_in_all") is False and same.get(k) is True and moved is not False:
             degraded.append(_p(K.FIELD_SAME, A.FIELD, f"field {_key(k)} same in all rows", field=k))
     hashes = observed.get("hashes") or {}
     for group, word, area, field in (("headers", "header", A.HEADER, "text_hash"),

@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, Union
 from olssigo import charset, urls
 from olssigo.dom import Document, Element, parse
 from olssigo.links import link_identity
-from olssigo.measure import CONSTANT_MIN_COUNT, box_hash, value_shape
+from olssigo.measure import CONSTANT_MIN_COUNT, box_hash, value_shape, value_steps
 from olssigo.selector import SELF, InvalidSelector, Selector, compile
 from olssigo.text import collapse, hidden_elements, md_of, raw_text, text_of
 
@@ -590,6 +590,22 @@ def _joined(v: Value) -> str:
     return v or ""
 
 
+def _values(rows: List[Tuple[Dict[str, Value], RunSet, List[str]]], key: str) -> List[Value]:
+    return [row.get(key) for row, _s, _a in rows if key in row and not _empty(row.get(key))]
+
+
+def _is_text(f: Mapping[str, Any]) -> bool:
+    """Only text fields have a value shape — the shape of an address or a picture means nothing."""
+    return (f.get("attr") or "text") in ("text", "md") and f.get("type") != "IMAGE"
+
+
+def _texts(values: List[Value]) -> List[str]:
+    out: List[str] = []
+    for v in values:
+        out.extend(_scalars(v))
+    return out
+
+
 def observe(rows: List[Tuple[Dict[str, Value], RunSet, List[str]]], sets: List[RunSet]) -> Dict[str, Any]:
     """Rule 11. Miss rates count the fields of the set each row came from; value shapes and "all the same" cover every
     field name of the unit, read through its representative field (the first set, in set order, that has the name)."""
@@ -608,12 +624,9 @@ def observe(rows: List[Tuple[Dict[str, Value], RunSet, List[str]]], sets: List[R
     shapes: Dict[str, Any] = {}
     same: Dict[str, Optional[bool]] = {}
     for k, f in first.items():
-        values = [row.get(k) for row, _s, _a in rows if k in row and not _empty(row.get(k))]
-        if (f.get("attr") or "text") in ("text", "md") and f.get("type") != "IMAGE":
-            texts: List[str] = []
-            for v in values:
-                texts.extend(_scalars(v))
-            shapes[k] = value_shape(texts)
+        values = _values(rows, k)
+        if _is_text(f):
+            shapes[k] = value_shape(_texts(values))
         joined = [_joined(v) for v in values]
         if _is_address(f):
             joined = [j for j in joined if not j.startswith("data:")]
@@ -628,11 +641,13 @@ def observe(rows: List[Tuple[Dict[str, Value], RunSet, List[str]]], sets: List[R
 
 def set_observation(run: Run, s: RunSet) -> Dict[str, Any]:
     """The verdict's observations for one set: rule 11 counted on the rows that set produced, over its own fields — a
-    field name another set of the list shares is not mixed in. Empty when the read failed."""
+    field name another set of the list shares is not mixed in — and the steps its values take one by one. Empty when
+    the read failed."""
     if run.error:
         return {}
     mine = [r for r in run.rows() if r[1] is s]
-    return {**observe(mine, [s]), "row_count": len(mine)}
+    steps = {f["key"]: value_steps(_texts(_values(mine, f["key"]))) for f in s.fields if _is_text(f)}
+    return {**observe(mine, [s]), "value_steps": steps, "row_count": len(mine)}
 
 
 def links_not_addresses(rows: List[Mapping[str, Any]], link_keys: List[str], page_url: str,

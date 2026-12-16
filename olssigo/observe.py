@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Mapping, Optional
 
 from olssigo.dom import Document, Element
-from olssigo.measure import majority_hash, place_text, text_hash
+from olssigo.measure import place_text, shape_hashes, text_hash
 from olssigo.selector import SELF, InvalidSelector, compile
 
 #: How many records' shapes are measured for the majority (the verdict rules' `shape_roots`).
@@ -99,10 +99,10 @@ def observed(doc: Document, unit: Mapping[str, Any], list_raw: Optional[Mapping[
         return {k: table[k] for k in live if table and table.get(k) is not None}
 
     out: Dict[str, Any] = {k: p[k] for k in ("list_count", "record_count", "match_count") if k in p}
-    out["structure_hash"] = majority_hash(p["roots"])
+    out["structure_hashes"] = shape_hashes(p["roots"])
     failed = "error_kind" in read
     out["fields"] = {} if failed else pick(own.get("miss_rates"))
-    out["shapes"] = {} if failed else pick(own.get("value_shapes"))
+    out["shapes"] = {} if failed else pick(own.get("value_steps"))
     out["same_values"] = {} if failed else pick(own.get("same_values"))
     if not single and not failed and own.get("row_count") is not None:
         out["row_count"] = own["row_count"]

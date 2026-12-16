@@ -167,7 +167,6 @@ class ProblemKind(_Text):
     RECORD_MATCHED_MANY = "record_matched_many"    # a single record: matched N
     EVERY_FIELD_EMPTY = "every_field_empty"        # every field empty
     FIELDS_EMPTY = "fields_empty"                  # N of M fields empty
-    STRUCTURE_CHANGED = "structure_changed"        # the rows' shape changed and there are fewer
     # degraded
     FEWER_RECORDS = "fewer_records"                # records A -> B
     MORE_RECORDS = "more_records"                  # more records A -> B
