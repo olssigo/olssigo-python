@@ -365,7 +365,7 @@ class Olssigo:
                 self._remember_fit(fit_key, None)
             return done(result, seen, current_id, "current")
         if isinstance(the_map, Map) and use_spares:
-            tried = []
+            tried: List[Dict[str, Any]] = []
             for head in the_map.spares:
                 spare = self._maps.spare_map(the_map, head["map_id"], head)
                 cut = usable(spare)
