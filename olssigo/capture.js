@@ -374,14 +374,14 @@ const __collect = () => (() => {
     return style;
   }
 
-  function collect(el, parentId, childIndex) {
+  function collect(el, parentId, childIndex, siblingCount) {
     if (nodes.length >= MAX_NODES) { truncated = true; return; }
     if (SKIP_TAGS.has(el.tagName)) return;
 
     const rect = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
     if (!isVisible(rect, cs, el)) {
-      if (parentId !== null) stub(el, { visible: parentId }, childIndex);
+      if (parentId !== null) stub(el, { visible: parentId }, childIndex, siblingCount);
       return;
     }
 
@@ -397,6 +397,7 @@ const __collect = () => (() => {
       text: typedIn(el) ? '' : ownText(el),
 
       dom_child_index: childIndex,
+      dom_sibling_count: siblingCount,
 
       x: Math.round(rect.x + scrollX),
       y: Math.round(rect.y + scrollY),
@@ -430,8 +431,9 @@ const __collect = () => (() => {
     });
 
     const children = el.children;
-    for (let i = 0; i < children.length; i++) {
-      collect(children[i], id, i);
+    const count = children.length;
+    for (let i = 0; i < count; i++) {
+      collect(children[i], id, i, count);
       if (nodes.length >= MAX_NODES) { truncated = true; break; }
     }
   }
@@ -446,7 +448,7 @@ const __collect = () => (() => {
       | (!typedIn(el) && ownText(el) ? VALUE_TEXT : 0);
   }
 
-  function stub(el, parent, childIndex) {
+  function stub(el, parent, childIndex, siblingCount) {
     if (hidden.length >= MAX_HIDDEN_NODES || SKIP_TAGS.has(el.tagName)) return;
     const tmp = hidden.length;
     if (isRelNext(el)) relNextHidden.push(tmp);
@@ -457,10 +459,12 @@ const __collect = () => (() => {
       tag: el.tagName.toLowerCase(),
       class_list: Array.from(el.classList).slice(0, 12),
       dom_child_index: childIndex,
+      dom_sibling_count: siblingCount,
       value_flags: valueFlags(el),
     });
     const children = el.children;
-    for (let i = 0; i < children.length; i++) stub(children[i], { hidden: tmp }, i);
+    const count = children.length;
+    for (let i = 0; i < count; i++) stub(children[i], { hidden: tmp }, i, count);
   }
 
   function navigationStatus() {
@@ -474,7 +478,8 @@ const __collect = () => (() => {
 
   const body = document.body;
   collect(body, null, body.parentElement
-    ? Array.prototype.indexOf.call(body.parentElement.children, body) : 0);
+    ? Array.prototype.indexOf.call(body.parentElement.children, body) : 0,
+  body.parentElement ? body.parentElement.children.length : 1);
   hiddenEls.forEach((el, tmp) => nodeIds.set(el, nextId + tmp));
   __g.NODE_IDS = nodeIds;
 
@@ -497,6 +502,7 @@ const __collect = () => (() => {
       parent_id: 'visible' in h.parent ? h.parent.visible : nextId + h.parent.hidden,
       class_list: h.class_list,
       dom_child_index: h.dom_child_index,
+      dom_sibling_count: h.dom_sibling_count,
       value_flags: h.value_flags,
     })),
     rel_next: [...relNextShown, ...relNextHidden.map((tmp) => nextId + tmp)],

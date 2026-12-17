@@ -22,7 +22,7 @@ class Text:
 class Element:
     """An element. `order` is its index in document order; `end` is the order of its last descendant."""
 
-    __slots__ = ("tag", "name", "attrs", "children", "parent", "order", "end", "position", "classes")
+    __slots__ = ("tag", "name", "attrs", "children", "parent", "order", "end", "position", "count", "classes")
 
     def __init__(self, tag: str, attrs: Dict[str, str], parent: Optional["Element"]) -> None:
         self.tag = tag                     # local name as parsed (SVG keeps its case: foreignObject)
@@ -33,6 +33,7 @@ class Element:
         self.order = 0
         self.end = 0
         self.position = 1                  # 1-based index among the parent's element children (:nth-child)
+        self.count = 0                     # how many element children this element has
         cls = attrs.get("class")
         # class tokens split on ASCII whitespace, as the browser's classList does
         self.classes = cls.split() if cls else []
@@ -43,6 +44,12 @@ class Element:
     def contains(self, other: "Element") -> bool:
         """`other` is a descendant of this element (not the element itself)."""
         return self.order < other.order <= self.end
+
+    @property
+    def position_from_end(self) -> int:
+        """1-based index from the end among the parent's element children (:nth-last-child)."""
+        parent = self.parent
+        return 1 if parent is None else parent.count - self.position + 1
 
     def elements(self) -> List["Element"]:
         """Element children in order."""
@@ -103,6 +110,7 @@ def parse(html: str) -> Document:
                 element = Element(tag, _attrs(node), parent)
                 position += 1
                 element.position = position
+                parent.count = position
                 element.order = len(elements)
                 elements.append(element)
                 parent.children.append(element)

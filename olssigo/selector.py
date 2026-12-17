@@ -17,14 +17,17 @@ SELF = ":self"
 #   selector_list := complex (',' complex)*
 #   complex       := compound (combinator compound)*        combinator: '>' (child) or whitespace (descendant)
 #   compound      := ('*' | tag)? ('.' class)* ('[class*="' stem '"]')* ('[href]')? (':nth-child(' n ')')?
+#                    (':nth-last-child(' m ')')?
 # Tags are case-insensitive; classes are case-sensitive and compared with the class attribute's tokens; a stem is a
-# substring of the raw class attribute; `[href]` means the attribute exists; n >= 1.
+# substring of the raw class attribute; `[href]` means the attribute exists; n >= 1 counts element children from the
+# start and m >= 1 from the end. With both, the element matches only among exactly n + m - 1 siblings.
 _WS = " \t\n\f\r"
 _TAG = re.compile(r"[A-Za-z][A-Za-z0-9-]*")
 # An identifier: optional '-', then a letter / '_' / non-ASCII, then letters, digits, '_', '-' or non-ASCII.
 _CLASS = re.compile(r"-?(?:[A-Za-z_]|[^\x00-\x7f])(?:[A-Za-z0-9_-]|[^\x00-\x7f])*")
 _STEM = re.compile(r'\[class\*="([A-Za-z0-9_-]+)"\]')
 _NTH = re.compile(r":nth-child\(([0-9]+)\)")
+_NTH_LAST = re.compile(r":nth-last-child\(([0-9]+)\)")
 
 
 class InvalidSelector(ValueError):
@@ -32,15 +35,16 @@ class InvalidSelector(ValueError):
 
 
 class Compound:
-    __slots__ = ("tag", "classes", "stems", "href", "nth")
+    __slots__ = ("tag", "classes", "stems", "href", "nth", "nth_last")
 
     def __init__(self, tag: Optional[str], classes: Tuple[str, ...], stems: Tuple[str, ...], href: bool,
-                 nth: Optional[int]) -> None:
+                 nth: Optional[int], nth_last: Optional[int] = None) -> None:
         self.tag = tag            # lower-case tag, or None for '*' / no tag
         self.classes = classes
         self.stems = stems
         self.href = href
         self.nth = nth
+        self.nth_last = nth_last
 
     def matches(self, e: Element) -> bool:
         if self.tag is not None and e.name != self.tag:
@@ -60,6 +64,8 @@ class Compound:
         if self.href and "href" not in e.attrs:
             return False
         if self.nth is not None and e.position != self.nth:
+            return False
+        if self.nth_last is not None and e.position_from_end != self.nth_last:
             return False
         return True
 
@@ -160,9 +166,16 @@ def _compound(text: str, at: int) -> Tuple[Compound, int]:
         if nth < 1:
             raise InvalidSelector(text)
         at = m.end()
+    nth_last: Optional[int] = None
+    m = _NTH_LAST.match(text, at)
+    if m:
+        nth_last = int(m.group(1))
+        if nth_last < 1:
+            raise InvalidSelector(text)
+        at = m.end()
     if at == start:
         raise InvalidSelector(text)          # an empty compound
-    return Compound(tag, tuple(classes), tuple(stems), href, nth), at
+    return Compound(tag, tuple(classes), tuple(stems), href, nth, nth_last), at
 
 
 def _skip_ws(text: str, at: int) -> int:

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.3
+
+- A field selector may pin its place from both ends: `:nth-last-child(m)` after `:nth-child(n)`
+  (`li:nth-child(1):nth-last-child(2) > span`). Such a field reads only in records that still have as many sibling
+  lines as at the scan; a record with a line more or fewer gives `None` for it, never the value of a neighbouring
+  line. Earlier versions cannot read these selectors — the server asks them to upgrade.
+- The capture script reports each element's sibling count, so a rebuilt map can carry such fields.
+
 ## 0.5.2
 
 - Lists that mix rows of different builds — pinned notices among numbered posts, rows with and without an attachment
