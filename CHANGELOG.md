@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.4
+
+- A new event, `page_removed` (`EventKind.PAGE_REMOVED`, a warning): loading took a page off the list — its maps were
+  deleted (`data.reason` `deleted`), or it moved to a group you did not load (`left_group`). It comes once, on the
+  load that saw the page go, with the page's last `map_id`, `page_id`, `alias` and `data.page_key` (and `data.url`).
+  A first load and a load from the cache give none. Before, such a page left the list without a word.
+- A `Page` you still hold after its page left the list reads `no_map`, as before.
+
 ## 0.5.3
 
 - A field selector may pin its place from both ends: `:nth-last-child(m)` after `:nth-child(n)`

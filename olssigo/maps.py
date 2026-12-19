@@ -112,6 +112,13 @@ def _new_sync() -> Dict[str, Any]:
             "too_new": {}}           # map id → its version, for files newer than this SDK reads
 
 
+#: Why a page left the list (`page_removed` · `data.reason`): its maps were deleted, or it moved out of every target
+#: loaded.
+_DELETED = "deleted"
+_LEFT_GROUP = "left_group"
+_LEFT = {_DELETED: "its maps were deleted — the page left the list",
+         _LEFT_GROUP: "it moved to a group that is not loaded — the page left the list"}
+
 #: What loading takes: ("group", a group id or "default") or ("pages", Page IDs).
 Target = Tuple[str, Union[str, Tuple[str, ...]]]
 _PAGES = "pages"
@@ -139,9 +146,9 @@ def _held(state: Mapping[str, Any], line: Mapping[str, Any]) -> bool:
     return False
 
 
-def _rescope(state: Dict[str, Any]) -> None:
+def _rescope(state: Dict[str, Any], gone: Optional[Dict[str, str]] = None) -> None:
     """After the tree changed: a group target whose groups differ loads its list again (its new pages do not come as
-    changes); one whose group is gone is dropped. Then the lines no target holds are dropped."""
+    changes); one whose group is gone is dropped. Then the lines no target holds are dropped (noted in `gone`)."""
     tree = _tree_of(state)
     targets = state.setdefault("targets", {})
     for key in [k for k in targets if k != _PAGES]:
@@ -155,6 +162,8 @@ def _rescope(state: Dict[str, Any]) -> None:
             entry.update(scope=scope, done=False, next=None)
     for key in [k for k, ln in state["pages"].items() if not _held(state, ln)]:
         del state["pages"][key]
+        if gone is not None:
+            gone[key] = _LEFT_GROUP
 
 
 def _merge(mine: Dict[str, Any], theirs: Mapping[str, Any]) -> None:
@@ -348,6 +357,7 @@ class _Maps:
         self._lock = threading.RLock()            # one load · adopt · revert at a time — reads never take it
         self._swap_lock = threading.Lock()        # only to put a snapshot in place
         self._kit: Optional[_Kit] = None
+        self._gone: Dict[str, str] = {}           # page key → why it left the list, during one load
 
     # ── the snapshot reads use ──────────────────────────────────────────────────────────────────────────────────────
     def kit(self) -> _Kit:
@@ -448,6 +458,8 @@ class _Maps:
         with self._lock:
             state = self._state()
             before = {k: (ln.get("map") or {}).get("map_id") for k, ln in state["pages"].items()}
+            held = {k: dict(ln) for k, ln in state["pages"].items() if ln.get("map")}
+            self._gone = {}
             changed = synced = False
             now = time()
             if state.get("cursor") and (state.get("next") or now >= (state.get("sync_after") or 0)):
@@ -482,6 +494,7 @@ class _Maps:
                 earlier = self._kit.failed if self._kit is not None else frozenset()
                 kit = self._swap(state, failed | {m for m in earlier if not self._cache.has_body(m)})
             self._refreshed(before, kit)
+            self._removed(held, state)
             self._too_new(state, lines)
             return kit, wanted, ids
 
@@ -618,17 +631,18 @@ class _Maps:
             state.update(cursor=answer.get("resume_cursor") or state["cursor"], cursor_at=started, next=None,
                          synced_at=time(), sync_after=time() + _after(answer))
             if (state.get("groups") or {}).get("revision") != tree_was:
-                _rescope(state)
+                _rescope(state, self._gone)
             return
 
-    @staticmethod
-    def _apply(state: Dict[str, Any], line: Mapping[str, Any], *, held: bool) -> None:
+    def _apply(self, state: Dict[str, Any], line: Mapping[str, Any], *, held: bool) -> None:
         key = line.get("page_key")
         if not isinstance(key, str):
             return
         if line.get("map") is None or not held:
-            state["pages"].pop(key, None)              # deleted, or moved out of every target loaded
+            if state["pages"].pop(key, None) is not None:
+                self._gone[key] = _DELETED if line.get("map") is None else _LEFT_GROUP
             return
+        self._gone.pop(key, None)
         state["pages"][key] = _keep_rebuild(state["pages"].get(key), line)
 
     def _fetch(self, state: Dict[str, Any], lines: List[Dict[str, Any]], failed: Set[str]) -> bool:
@@ -692,6 +706,7 @@ class _Maps:
                     continue
                 if spare is None:
                     state["pages"].pop(key, None)      # deleted since the list was read
+                    self._gone[key] = _DELETED
                 else:
                     line["spares"] = [s for s in line.get("spares") or [] if s.get("job_id") != job]
         return changed
@@ -740,6 +755,19 @@ class _Maps:
                 self._client._emit(Event("map_refreshed", new, (f"{old} -> {new}",),
                                          data={"previous_map_id": old, "map_id": new},
                                          page_id=line.get("page_id"), alias=line.get("alias")))
+
+    def _removed(self, held: Mapping[str, Mapping[str, Any]], state: Mapping[str, Any]) -> None:
+        """`page_removed` for each page with a map before this load that is not in the list after it, when the
+        server's answer said why (`data.reason`) — a page is not removed by a load that used the cache."""
+        pages = state.get("pages") or {}
+        for key in sorted(k for k in held if k not in pages and k in self._gone):
+            line = held[key]
+            data: Dict[str, Any] = {"reason": self._gone[key], "page_key": key}
+            if line.get("url"):
+                data["url"] = line["url"]
+            self._client._emit(Event("page_removed", (line.get("map") or {}).get("map_id"), (_LEFT[self._gone[key]],),
+                                     data=data, page_id=line.get("page_id"), alias=line.get("alias")))
+        self._gone = {}
 
     # ── the rebuild flow ────────────────────────────────────────────────────────────────────────────────────────────
     def current(self, line: Dict[str, Any]) -> Optional[Map]:

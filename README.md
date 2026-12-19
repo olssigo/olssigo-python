@@ -362,7 +362,9 @@ All of these live in `olssigo.errors` and are `OlssigoError`s — catch that for
 
 What happened during a call is on its result: `reading.events`, `result.events`, `pages.events`. Each event has
 `kind` (`EventKind`), `page_id`, `alias` (the page's name), `map_id`, `reasons` and `data`. Every event is also a line
-on the `olssigo` logger at its level (`info` · `warning` · `error` — the guide lists them). The SDK sets up no logging:
+on the `olssigo` logger at its level (`info` · `warning` · `error` — the guide lists them). A page that leaves the list
+— its maps deleted in the extension, or moved to a group you did not load — gives `page_removed` once (a warning); a
+`Page` you still hold for it reads `no_map`. The SDK sets up no logging:
 what shows, and where, is your app's. With none set up, Python prints the warnings to stderr. To choose:
 
 ```python

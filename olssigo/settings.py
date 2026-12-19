@@ -83,10 +83,11 @@ RETRY_JITTER = 0.5
 #: Log level of each event kind.
 EVENT_LEVELS = {
     "rebuild_failed": "error",
-    # map_adopted warns: a rebuilt map may change list keys that your storage code depends on
+    # map_adopted warns: a rebuilt map may change list keys that your storage code depends on; page_removed: a page
+    # your run reads left the list
     **{kind: "warning" for kind in ("cached_maps", "rebuild_rejected", "rebuild_skipped", "rebuild_unchecked",
                                      "viewport_mismatch", "link_not_address", "other_page", "map_adopted",
-                                     "map_not_loaded", "throttled", "map_too_new", "rebuild_left_out")},
+                                     "map_not_loaded", "throttled", "map_too_new", "rebuild_left_out", "page_removed")},
     **{kind: "info" for kind in ("spare_used", "map_refreshed", "rebuild_submitted", "rebuild_resumed", "rebuild_ready",
                                   "map_reverted", "read_without", "vendor_seen")},
 }

@@ -148,7 +148,8 @@
                   "n": 3
                 },
                 "margin": 0.96,
-                "inferred": true
+                "inferred": true,
+                "order": 0
               },
               {
                 "key": "text_2",
@@ -167,7 +168,8 @@
                   "n": 3
                 },
                 "margin": 0.97,
-                "inferred": true
+                "inferred": true,
+                "order": 1
               }
             ],
             "headings": [],

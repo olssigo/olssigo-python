@@ -53,7 +53,7 @@ by going through your whole account, so its first load takes long when you have 
 
 Both give a `PageSet`: iterate it for its `Page`s (newest extraction first), `len()` it, index it. `pages.rules` is
 the rules every page is read by; `pages.events` what loading did (`cached_maps` · `map_not_loaded` · `throttled` ·
-`map_refreshed` · `map_too_new`). For other rules, load again with them — a process may load as many sets as it likes,
+`map_refreshed` · `page_removed` · `map_too_new`). For other rules, load again with them — a process may load as many sets as it likes,
 and they share the cache.
 
 `pages.refresh()` is how what changed in the extension reaches your script — once the interval has passed, with one
@@ -63,8 +63,8 @@ request for everything loaded in the process; `pages.events` then says what this
 |---|---|
 | a new page scanned into a loaded group | its page and map files come in |
 | a page scanned again, or its map edited | the new map is the page's current one (event `map_refreshed`) |
-| a page or its maps deleted | the page goes |
-| a page moved into a loaded group, or out of it | it comes in, or goes |
+| a page or its maps deleted | the page goes (event `page_removed`, `data.reason` `deleted`) |
+| a page moved into a loaded group, or out of it | it comes in, or goes (event `page_removed`, `left_group`) |
 | a subgroup moved into or out of a loaded group | that group is loaded again |
 | a loaded group deleted | it is dropped; loading it again is a `ValueError` |
 
@@ -661,6 +661,7 @@ The events of `page.revert()` go to the logger only.
 | `map_not_loaded` | warning | the page was loaded but its map file could not be downloaded (`data.cause`) — `pages.refresh()` |
 | `map_too_new` | warning | the page's map is newer than this SDK reads (`data.version` · `data.max`) |
 | `map_refreshed` | info | loading brought a new current map for the page (`data.previous_map_id` · `data.map_id`) |
+| `page_removed` | warning | loading took the page off the list — its maps were deleted or it moved to a group not loaded (`data.reason` `deleted` · `left_group` · `data.page_key` · `data.url`); a `Page` you still hold reads `no_map` |
 | `cached_maps` · `throttled` | warning | the server did not answer; the cache did · the server asked to wait (`data.retry_after`); the loaded maps were used |
 | `rebuild_submitted` · `rebuild_resumed` · `rebuild_ready` | info | sent · an open rebuild taken up (`data.ticket` · `data.status`) · checked, waiting for `adopt()` |
 | `map_adopted` | warning | a rebuilt map is the page's map (`data.key_changes` — your store should know) |

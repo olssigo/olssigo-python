@@ -421,6 +421,94 @@ class Y14Upgrade(Case):
                 self.assertIn("newer olssigo", str(caught.exception))
 
 
+class Y15PageRemoved(Case):
+    """A page that leaves the loaded list — its maps deleted, or moved out of every target loaded — gives
+    `page_removed` once, on the load that saw it go. A first load and a load from the cache give none."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.server.add_group("grp_a", "A")
+        self.server.add_group("grp_b", "B")
+        self.one = self.server.put(url_of(1), body=map_v1(), group="grp_a")
+        self.two = self.server.put(url_of(2), body=map_v1(), group="grp_a")
+
+    @staticmethod
+    def removed(lines: Any) -> List[Any]:
+        return [e for e in lines.events if e.kind == "page_removed"]
+
+    def line(self, url: str) -> Any:
+        return self.server.pages[handle_of(url)]
+
+    @staticmethod
+    def urls(lines: Any) -> List[str]:
+        return sorted(m.url for m in lines)
+
+    def test_Y15_deleted(self) -> None:
+        kit = self.kit()
+        self.assertEqual(self.removed(kit.maps(group="grp_a")), [], "a first load gave page_removed")
+        page_id = self.line(url_of(1))["page_id"]
+        self.server.delete(handle_of(url_of(1)))
+        later(self, past())
+        with self.assertLogs("olssigo", "WARNING") as logs:
+            lines = kit.maps(group="grp_a")
+        (event,) = self.removed(lines)
+        self.assertEqual((event.map_id, event.page_id), (self.one["meta"]["id"], page_id))
+        self.assertEqual(event.data, {"reason": "deleted", "page_key": handle_of(url_of(1)), "url": url_of(1)})
+        self.assertTrue(event.reasons)
+        self.assertEqual(len([m for m in logs.output if "page_removed" in m]), 1, "not one warning line")
+        self.assertEqual(self.urls(lines), [url_of(2)])
+        self.assertEqual(kit.read(html_v1(), url_of(1)).verdict, "no_map")
+        later(self, 2 * past())
+        self.assertEqual(self.removed(kit.maps(group="grp_a")), [], "the same page was removed twice")
+
+    def test_Y15_left_group(self) -> None:
+        kit = self.kit()
+        kit.maps(group="grp_a")
+        self.server.move(handle_of(url_of(2)), "grp_b")
+        later(self, past())
+        (event,) = self.removed(kit.maps(group="grp_a"))
+        self.assertEqual(event.data["reason"], "left_group")
+        self.assertEqual(event.map_id, self.two["meta"]["id"])
+
+    def test_Y15_moved_between_loaded_groups_is_not_removed(self) -> None:
+        kit = self.kit()
+        kit.maps(group="grp_a")
+        kit.maps(group="grp_b")
+        self.server.move(handle_of(url_of(2)), "grp_b")
+        later(self, past())
+        self.assertEqual(self.removed(kit.maps(group="grp_a")), [], "a page still in a loaded group was removed")
+
+    def test_Y15_none_from_the_cache(self) -> None:
+        self.kit().maps(group="grp_a")
+        self.server.delete(handle_of(url_of(1)))
+        self.server.stop()
+        later(self, past())
+        lines = self.kit().maps(group="grp_a")
+        self.assertEqual([e.kind for e in lines.events], ["cached_maps"])
+
+    def test_Y15_with_map_refreshed(self) -> None:
+        kit = self.kit()
+        kit.maps(group="grp_a")
+        newer = self.server.put(url_of(2), body=map_v2(), extracted_at="2026-11-05T00:00:00Z", group="grp_a")
+        self.server.delete(handle_of(url_of(1)))
+        later(self, past())
+        events = kit.maps(group="grp_a").events
+        self.assertEqual(sorted(e.kind for e in events), ["map_refreshed", "page_removed"])
+        (refreshed,) = [e for e in events if e.kind == "map_refreshed"]
+        self.assertEqual(refreshed.data["map_id"], newer["meta"]["id"])
+
+    def test_Y15_a_page_held_reads_no_map(self) -> None:
+        olssigo_ = Connection(KEY, base_url=self.server.url, cache=self.folder)
+        pages = olssigo_.group("grp_a")
+        held = next(p for p in pages if p.url == url_of(1))
+        self.server.delete(handle_of(url_of(1)))
+        later(self, past())
+        (event,) = [e for e in pages.refresh().events if e.kind == "page_removed"]
+        self.assertEqual(event.data["reason"], "deleted")
+        self.assertEqual(pages.find(url_of(1)), ())
+        self.assertEqual(held.read(html_v1()).verdict, "no_map")
+
+
 class Y11Docs(unittest.TestCase):
 
     def test_Y11_no_on_event_and_no_old_paths(self) -> None:

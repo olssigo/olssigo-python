@@ -44,6 +44,7 @@ class EventKind(_Text):
     CACHED_MAPS = "cached_maps"
     SPARE_USED = "spare_used"
     MAP_REFRESHED = "map_refreshed"
+    PAGE_REMOVED = "page_removed"
     REBUILD_SUBMITTED = "rebuild_submitted"
     REBUILD_READY = "rebuild_ready"
     MAP_ADOPTED = "map_adopted"
