@@ -32,6 +32,10 @@ Source = "https://github.com/olssigo/olssigo-python"
 Issues = "https://github.com/olssigo/olssigo-python/issues"
 
 # A TOML table runs until the next header — keep every [project] key above this line.
+# The checkers' versions are fixed, so a new release of one cannot fail a commit that passed before.
+[dependency-groups]
+dev = ["ruff==0.17.6", "mypy==2.4.1"]
+
 [tool.setuptools.dynamic]
 version = { attr = "olssigo.__version__" }
 

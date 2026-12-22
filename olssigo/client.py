@@ -336,14 +336,14 @@ class Olssigo:
 
         if isinstance(the_map, Map) and newer_version(the_map.raw) is not None:
             self._map_too_new(the_map.head or {}, newer_version(the_map.raw))
-            readable = []
+            readable: List[Dict[str, Any]] = []
             for head in the_map.spares if use_spares else []:
                 spare = self._maps.spare_map(the_map, head["map_id"], head)
                 cut = usable(spare) if spare is not None and newer_version(spare.raw) is None else None
                 if spare is not None and cut is not None:
                     spare_result, spare_seen = attempt(cut, spare)
-                    readable.append(dict(head, verdict=_fit(spare_result),
-                                         _read=(spare, spare_result, spare_seen)))
+                    readable.append({**head, "verdict": _fit(spare_result),
+                                     "_read": (spare, spare_result, spare_seen)})
             if not readable:
                 return None
             picked = choose_spare(readable) or readable[0]["map_id"]
@@ -370,11 +370,11 @@ class Olssigo:
                 spare = self._maps.spare_map(the_map, head["map_id"], head)
                 cut = usable(spare)
                 if spare is None or cut is None:
-                    tried.append(dict(head, verdict=None))
+                    tried.append({**head, "verdict": None})
                     continue
                 spare_result, spare_seen = attempt(cut, spare)
-                tried.append(dict(head, verdict=_fit(spare_result),
-                                  _read=(spare, spare_result, spare_seen)))
+                tried.append({**head, "verdict": _fit(spare_result),
+                              "_read": (spare, spare_result, spare_seen)})
             picked = choose_spare(tried)
             if picked is not None:
                 pick = next(t for t in tried if t["map_id"] == picked)
