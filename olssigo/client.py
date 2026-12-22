@@ -342,7 +342,7 @@ class Olssigo:
                 cut = usable(spare) if spare is not None and newer_version(spare.raw) is None else None
                 if spare is not None and cut is not None:
                     spare_result, spare_seen = attempt(cut, spare)
-                    readable.append(dict(head, verdict=spare_result["page"]["verdict"],
+                    readable.append(dict(head, verdict=_fit(spare_result),
                                          _read=(spare, spare_result, spare_seen)))
             if not readable:
                 return None
@@ -356,7 +356,7 @@ class Olssigo:
             cut = usable(spare)
             if spare is not None and cut is not None:
                 result, seen = attempt(cut, spare)
-                if result["page"]["verdict"] == "ok":
+                if _fit(result) == "ok":
                     return self._spare_used(done, result, seen, the_map, spare, fit_key)
             self._remember_fit(fit_key, None)
         result, seen = attempt(current, the_map)
@@ -373,7 +373,7 @@ class Olssigo:
                     tried.append(dict(head, verdict=None))
                     continue
                 spare_result, spare_seen = attempt(cut, spare)
-                tried.append(dict(head, verdict=spare_result["page"]["verdict"],
+                tried.append(dict(head, verdict=_fit(spare_result),
                                   _read=(spare, spare_result, spare_seen)))
             picked = choose_spare(tried)
             if picked is not None:
@@ -726,6 +726,12 @@ def _line_of(line: Mapping[str, Any], group: Optional[str]) -> Dict[str, Any]:
             "map_id": head.get("map_id"),
             "job_id": head.get("job_id"), "alias": line.get("alias"), "extracted_at": head.get("extracted_at"),
             "group": group, "last_rebuild": LastRebuild.of(line.get("last_rebuild"))}
+
+
+def _fit(result: Mapping[str, Any]) -> str:
+    """How well a map fits the page, for choosing among the page's maps — a unit no rebuild could fix does not count
+    against it (the reading's verdict still says it is missing)."""
+    return cast(str, result["_fit"])
 
 
 def _used(result: Any, map_id: Optional[str], role: str) -> Any:

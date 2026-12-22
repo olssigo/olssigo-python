@@ -78,10 +78,11 @@ class Outcome:
     checked: bool = False
     unmatched_names: List[Any] = field(default_factory=list)
     candidate_hash: Optional[str] = None
-    #: a candidate that fixed only the units that did not read: key → `kept` · `repaired` · `unrepaired`; None for one
-    #: built whole
+    #: a candidate that fixed only the units that did not read: key → `kept` · `repaired` · `unrepaired`, and
+    #: `added` for a new one in the place of an `unrepaired` one; None for a candidate built whole
     units: Optional[Dict[str, str]] = None
-    #: the fixes the check left out (key → `not_read` · `keys_lost`) — asked again with `without`, adopted with it
+    #: the fixes and added units the check left out (key → `not_read` · `keys_lost`) — asked again with `without`,
+    #: adopted with it
     left_out: Dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:

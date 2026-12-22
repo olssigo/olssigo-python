@@ -470,7 +470,8 @@ class K13NoHtmlLeaves(Case):
         self.assertNotIn("html", body)
         self.assertNotIn(marker, json.dumps(body))
         self.assertEqual(set(body) - {"model"},
-                         {"map_id", "url", "nodes", "hidden_nodes", "viewport", "scroll", "material", "units"})
+                         {"map_id", "url", "nodes", "hidden_nodes", "viewport", "scroll", "material", "units",
+                          "accept_added"})
         self.assertEqual(body["map_id"], self.human["meta"]["id"])
         self.assertEqual(body["units"], ["job_7f3a.list_0"], "the unit keys only — no verdict, reason, value or count")
 

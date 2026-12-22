@@ -428,10 +428,13 @@ class _Rebuilds:
         changes = key_changes(previous, candidate) if previous is not None else None
         hashed = state.get("candidate_hash")
         marks = state.get("units")
+        units = {str(k): str(v) for k, v in marks.items()} if isinstance(marks, Mapping) else None
+        if units is not None:
+            units.update((str(k), "added") for k in state.get("added") or [])
         return dict(ticket=ticket, map=candidate, previous_map_id=ticket.map_id, key_changes=changes,
                     unmatched_names=list(state.get("column_renames") or []),
                     candidate_hash=hashed if isinstance(hashed, str) else None,
-                    units={str(k): str(v) for k, v in marks.items()} if isinstance(marks, Mapping) else None)
+                    units=units)
 
     def _checked(self, ticket: Ticket, base: Dict[str, Any], screen: Mapping[str, Any],
                  adopting: Any = False) -> Outcome:
@@ -461,8 +464,9 @@ class _Rebuilds:
 
         Every `kept` unit must read the screen as the previous map read it — else the candidate is `rejected`
         (`check`) and declined. A `repaired` unit that still does not read it (`ok` or `degraded` with a record), or
-        whose fix drops a field key with `adopting="if_core_kept"`, is left out: the candidate is asked for once more
-        without those fixes (no new model run, no credit), and checked again. Units left `unrepaired` are not
+        whose fix drops a field key with `adopting="if_core_kept"`, is left out, and so is an `added` one that does not
+        read the screen (it drops nothing: the unit it replaces stays): the candidate is asked for once more without
+        those (no new model run, no credit), and checked again. Units left `unrepaired` are not
         checked — their mark is the point. A candidate that fixed nothing passes too."""
         client = self._client
         candidate, marks = base["map"], dict(base["units"] or {})
@@ -485,13 +489,13 @@ class _Rebuilds:
         left: Dict[str, str] = {}
         changes = base["key_changes"] or {}
         for k, mark in marks.items():
-            if mark != "repaired":
+            if mark not in ("repaired", "added"):
                 continue
             verdict, rows = after.get(k, ("missing", 0))
             if verdict not in ("ok", "degraded") or rows < 1:
                 left[k] = "not_read"
-            elif adopting == "if_core_kept" and lost_keys((changes.get("fields") or {}).get(k) or {},
-                                                           _core(adopting)):
+            elif mark == "repaired" and adopting == "if_core_kept" and \
+                    lost_keys((changes.get("fields") or {}).get(k) or {}, _core(adopting)):
                 left[k] = "core_lost"
         if left and asked:
             return rejected("the candidate asked without the left-out fixes still has fixes that do not read the "
@@ -508,8 +512,9 @@ class _Rebuilds:
             if again.status != "ready":
                 return again
             client._event("rebuild_left_out", ticket.map_id,
-                          tuple(f"{k}: " + ("the fix still does not read the page" if why == "not_read" else
-                                            "the fix drops a core field key")
+                          tuple(f"{k}: " + ("the fix drops a core field key" if why == "core_lost" else
+                                            "the added list does not read the page" if marks[k] == "added" else
+                                            "the fix still does not read the page")
                                 for k, why in left.items()),
                           data={"left_out": dict(left), "candidate_map_id": again.map.id if again.map else None})
             return dataclasses.replace(again, left_out={**left, **again.left_out})
@@ -742,12 +747,13 @@ def _path_only(url: Any) -> Any:
 def _rescan_body(raw: Mapping[str, Any], map_id: Optional[str], captured: Mapping[str, Any],
                  viewport: Any, units: List[str]) -> Dict[str, Any]:
     """The rebuild request: nodes, the address without its query, viewport, scroll, the material the server measures
-    the candidate from, and the keys of the units to fix (keys only — no verdict, reason, value or count) — never the
-    HTML."""
+    the candidate from, the keys of the units to fix (keys only — no verdict, reason, value or count) and that a new
+    unit in the place of one it cannot fix is welcome — never the HTML."""
     body: Dict[str, Any] = {"map_id": map_id, "url": _path_only(captured.get("url")), "nodes": captured["nodes"],
                             "hidden_nodes": captured.get("hidden_nodes") or [],
                             "viewport": viewport, "scroll": captured.get("scroll") or {"x": 0, "y": 0},
-                            "material": _material_of(captured), "units": list(units)}
+                            "material": _material_of(captured), "units": list(units),
+                            "accept_added": True}
     model = ((raw.get("meta") or {}).get("made_by") or {}).get("model")
     if model:
         body["model"] = model

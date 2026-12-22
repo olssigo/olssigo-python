@@ -41,8 +41,10 @@ class UnitReading:
     - `fields`: per field key that is on, `role` (`title` · `value` · `body` · None) and this read's signals —
       `fill_now` · `fill_scan` · `same_now` · `placeholder_now` · `shape_now` · `shape_scan`.
     - `place` (`UnitPlace`): where the unit was when the page was scanned; None in older maps.
-    - `unfixed_since` (UTC `datetime`): when a rebuild last could not fix this unit — it is then left out of the page's
-      verdict (`reading.unfixed`); None when none could not.
+    - `unfixed_since` (UTC `datetime`): when a rebuild last could not fix this unit — while it does not read, the page
+      is `degraded`, not `stale` (`reading.unfixed`); None when none could not.
+    - `replaces`: the key of the unfixed unit this one took the place of — a rebuild added it (`RebuildUnit.ADDED`);
+      None for any other unit.
     - `rows()`: this unit's rows, the same as `reading.rows(unit=key, include_broken=True)`."""
     key: str
     kind: UnitKind
@@ -57,6 +59,7 @@ class UnitReading:
     fields: Dict[str, Dict[str, Any]]
     place: Optional[UnitPlace] = None
     unfixed_since: Optional[datetime] = None
+    replaces: Optional[str] = None
     _reading: Any = field(default=None, repr=False, compare=False)
 
     def rows(self) -> List[Dict[str, Any]]:
@@ -80,13 +83,14 @@ class Reading(Document):
 
     - `verdict` (`Verdict`) · `usable` (`ok` or `degraded`: the rows can be used).
     - `problems`: what gave the verdict (`Problem`s — the whole page's first, then each unit's); `outside_core`: what
-      was found outside the core, which gives no verdict; `unfixed`: the units a rebuild could not fix — left out of
-      the verdict.
+      was found outside the core, which gives no verdict; `unfixed`: the units a rebuild could not fix — one that does
+      not read makes the page `degraded`, not `stale`.
     - `rows(unit=None, include_broken=False)`: the rows of the units that read (`ok` · `degraded`); `units`: one
       `UnitReading` per unit.
     - What to do next: `try_browser` (fetching with a browser may help) · `retry_after` (seconds the site asked to
-      wait) · `should_rebuild` (rebuilding is on, due, and a unit needs it) with `rebuild_skip` (why not) ·
-      `rebuild(captured)`.
+      wait) · `needs_rescan` (a unit no rebuild could fix does not read — scan the page again in the extension; the
+      `problems` name the unit) · `should_rebuild` (rebuilding is on, due, and a unit needs it) with `rebuild_skip`
+      (why not) · `rebuild(captured)`.
     - `next_page` (the next page's address, when the map has a pager) · `page_id` · `page_key` · `map_id` · `map_role`
       (`MapRole` — the current map or a spare read it) · `url` · `page_no` · `same_page` · `vendors_seen` ·
       `challenge_marks` · `read_without` · `read_units` · `events`."""
@@ -118,7 +122,8 @@ class Reading(Document):
                     records_now=counts.get("now"), records_scan=counts.get("scan"),
                     boxes=len(item.get("boxes") or ()) if kind is UnitKind.LIST else int(item.get("row") is not None),
                     fields={k: {"role": mine.get(k), **dict(v)} for k, v in (signals.get("fields") or {}).items()},
-                    place=places.get(key), unfixed_since=parse_utc(item.get("unfixed_since")), _reading=self))
+                    place=places.get(key), unfixed_since=parse_utc(item.get("unfixed_since")),
+                    replaces=item.get("replaces"), _reading=self))
         return tuple(out)
 
     def rebuild(self, captured: Mapping[str, Any], *, units: Optional[Any] = None,
@@ -199,7 +204,8 @@ def reading_of(result: Result, *, status: Optional[int] = None, headers: Optiona
         "lists": lists, "single_records": singles, "next_page": _next_page(lists),
         "map_id": used.get("map_id", inner.get("map_id")), "map_role": used.get("role"),
         "try_browser": not rendered and any(a.kind == AdviceKind.RENDER for a in advice),
-        "retry_after": retry, "should_rebuild": False, "rebuild_skip": RebuildSkip(RebuildReason.OFF),
+        "retry_after": retry, "needs_rescan": inner["needs_rescan"],
+        "should_rebuild": False, "rebuild_skip": RebuildSkip(RebuildReason.OFF),
         "same_page": inner["same_page"], "page_no": inner["page_no"],
         "vendors_seen": vendors, "challenge_marks": marks, "read_without": list(inner["read_without"]),
         "read_units": None if read_units is None else list(read_units), "events": [],
@@ -219,7 +225,7 @@ def no_map(url: Optional[str], why: str, page_no: int = 1, *, page_id: Optional[
         "outside_core": [], "unfixed": [], "page_id": page_id, "page_key": page_key,
         "rows": [], "_all_rows": [], "lists": [], "single_records": [], "next_page": None,
         "map_id": None, "map_role": None, "try_browser": False, "retry_after": None,
-        "should_rebuild": False, "rebuild_skip": RebuildSkip(RebuildReason.BLOCKED),
+        "needs_rescan": False, "should_rebuild": False, "rebuild_skip": RebuildSkip(RebuildReason.BLOCKED),
         "same_page": None, "page_no": page_no, "vendors_seen": [], "challenge_marks": False,
         "read_without": [], "read_units": None if read_units is None else list(read_units), "events": [],
     }))
@@ -258,8 +264,8 @@ class RebuildResult:
       current one; None when nothing was captured. So the screen need not be read again.
     - `charged`: credits were spent by this call (a rebuild submitted — not one taken up, not one already under way).
     - `key_changes`: which list and field keys carry over; `units`: what it did with each unit (key → `RebuildUnit`:
-      `kept` · `fixed` · `unfixed`) — None when the map was built anew; `left_out`: the fixes the check did not use
-      (key → `LeftOutReason`).
+      `kept` · `fixed` · `unfixed` · `added`) — None when the map was built anew; `left_out`: the fixes and added units
+      the check did not use (key → `LeftOutReason`).
     - `retry_at` (UTC `datetime`): when a rebuild `skipped` for `interval` or `already_tried` may go (None: only with
       `force=True`); `resumed`: it took up the page's open rebuild; `map_id` (the candidate) · `previous_map_id` ·
       `page_id` · `events`; `id`: the rebuild's id (`page.last_rebuild.id` while it is open) — None when nothing was

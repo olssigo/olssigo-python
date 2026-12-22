@@ -98,12 +98,13 @@ is where the fetch ended after redirects (a response says it).
 | `rows(unit=None, include_broken=False)` | the rows, flat — of the units whose own verdict is `ok` or `degraded`, whatever the page's; `include_broken=True` for every unit's, `unit=` for one |
 | `problems` | the problems that gave the verdict — every unit's, in one list — as values (`Problem`: `kind` · `area` · `field` (a field key, or None — `FIELDS_EMPTY` counts several fields, judged over your core) · `before` · `now` (numbers: the scan's and this read's, e.g. the share of records with the field empty; the guide lists them per kind) · `unit` (a unit key) · `text`) |
 | `outside_core` | problems found outside your core (`Rules(core=…)`) — not in `problems`, and they give no verdict |
-| `units` | one `UnitReading` per unit: `key` · `kind` · `verdict` · `problems` · `records_now` · `records_scan` · `unfixed_since` · `fields` (a dict by field key: `role` · `fill_now` · `fill_scan` …) · `rows()` |
+| `units` | one `UnitReading` per unit: `key` · `kind` · `verdict` · `problems` · `records_now` · `records_scan` · `unfixed_since` · `replaces` · `fields` (a dict by field key: `role` · `fill_now` · `fill_scan` …) · `rows()` |
 | `try_browser` | a browser may read it: the plain HTML had no records, or the map's lists were not in it |
 | `retry_after` | seconds to wait, when the site said so (a 429, a 503 with `Retry-After`, `unavailable`) |
 | `should_rebuild` · `rebuild()` | below, "When a map breaks" |
 | `next_page` | the next page's address when the map has a pager (None on the last): `page.read(requests.get(reading.next_page), url=reading.next_page, page_no=2)` — pages count from 1 |
-| `unfixed` | units a rebuild could not fix — left out of the verdict (below) |
+| `needs_rescan` | a unit no rebuild could fix does not read: scan the page again in the extension — `problems` name the unit |
+| `unfixed` | units a rebuild could not fix (below) |
 | `map_role` · `events` · `to_dict()` | `current` or `spare` (which of the page's maps read it) · what happened · JSON |
 
 A row:
@@ -120,7 +121,7 @@ no identity: choose your own key — a link column if it is a real address, othe
 
 | Verdict | Meaning | What to do |
 |---|---|---|
-| `ok` · `degraded` | the map fits (`degraded`: fields went empty, or the count changed a lot) | use the data |
+| `ok` · `degraded` | the map fits (`degraded`: fields went empty, the count changed a lot, or a unit no rebuild could fix does not read) | use the data |
 | `stale` | the map no longer fits | rescan it in the extension, or rebuild it (below) |
 | `needs_browser` | the plain HTML has no records — the page is drawn by scripts | fetch with a browser (`try_browser`) |
 | `blocked` | 403 · 429 · 503, a challenge page, or a page much smaller than the map's | change how you fetch; wait `retry_after` |
@@ -278,9 +279,14 @@ for page in olssigo.group("grp_...", rules=rules):
 
 **What a rebuild changes.** It fixes only the units that do not read the page you captured; the others stay exactly
 as they were. `result.units` says what it did with each: `KEPT`, `FIXED`, or `UNFIXED` — the rebuild could not fix it.
-An unfixed unit is marked (`unit.unfixed_since`) and left out of the page's verdict (`reading.unfixed`), so a part that
-shows only at times (an event banner, "no posts today") does not keep the page `stale`; its rows come back with the
-part. When no unit reads the page, the map is built anew (`result.units` is `None`).
+When another unit took an unfixed one's place on the page, the rebuild adds it under a new key: `ADDED`, with
+`unit.replaces` naming the old one. `rows()` gives its rows like any other's; code that reads one key by name
+(`rows(unit=…)`, `list_key == …`) has to look at the new key.
+
+An unfixed unit is marked (`unit.unfixed_since`, `reading.unfixed`). While it does not read, the page is `degraded`,
+not `stale` — the other rows can be used — and `reading.needs_rescan` is `True`, also when an added unit reads in its
+place: whether that is the same list is for you to say, with a rescan in the extension. When the old unit reads again,
+the page is `ok` again. When no unit reads the page, the map is built anew (`result.units` is `None`).
 
 | `result.` | |
 |---|---|
@@ -288,7 +294,7 @@ part. When no unit reads the page, the map is built anew (`result.units` is `Non
 | `reason` | why it was rejected or skipped (`RebuildReason`) |
 | `reading` | the captured page read with the map the page has after the call — `None` when nothing was captured (a skip, or an open rebuild still running) |
 | `charged` · `resumed` | credits were spent by this call · it took up the page's open rebuild |
-| `key_changes` · `units` · `left_out` | the keys that change · per unit `KEPT` · `FIXED` · `UNFIXED` · fixes not used (`NOT_READ`, `CORE_LOST`) |
+| `key_changes` · `units` · `left_out` | the keys that change · per unit `KEPT` · `FIXED` · `UNFIXED` · `ADDED` · fixes and added units not used (`NOT_READ`, `CORE_LOST`) |
 
 **When credits are spent.** When the server accepts a rebuild and the model runs, whatever comes of it — like a scan.
 Nothing is spent when the call takes up an open rebuild (`resumed`), when it is `skipped` (whatever the reason —

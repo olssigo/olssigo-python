@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.5
+
+- A rebuild that cannot fix a unit may add the one that took its place on the page: `RebuildUnit.ADDED` in
+  `result.units`, under a new key, with `unit.replaces` naming the old one. The old unit stays, `UNFIXED`. `rows()`
+  gives the new unit's rows with the others'; code that reads a unit by its key has to look at the new key. An added
+  unit that does not read the captured page is left out (`left_out`: `NOT_READ`).
+- **A page can now be `degraded` where it was `ok`.** A unit no rebuild could fix was left out of the page's verdict;
+  now the page is `degraded` while that unit does not read, and `ok` again when it does. `usable` and the rows are the
+  same.
+- `reading.needs_rescan`: such a unit does not read — also when an added one reads in its place. Scan the page again in
+  the extension; `problems` name the unit. A unit without your core fields (`Rules(core=…)`), where another unit has
+  one, does not count.
+- Which of a page's maps reads it (the current one or a spare) is chosen as before.
+
 ## 0.5.4
 
 - A new event, `page_removed` (`EventKind.PAGE_REMOVED`, a warning): loading took a page off the list — its maps were

@@ -247,7 +247,8 @@ class R04Marks(Case):
         self.assertEqual(e.reasons, ("every broken unit was tried lately by a rebuild that could not fix it — next "
                                      f"from {again.to_dict()['retry_at']}, or pass force=True",))
         page = kit.read(no_heading(html_v1()), URL)
-        self.assertEqual((page.verdict, page.unfixed), (Verdict.OK, [REC]), "the marked unit is left out")
+        self.assertEqual((page.verdict, page.unfixed, page.needs_rescan), (Verdict.DEGRADED, [REC], True),
+                         "the marked unit does not make the page stale, and does not go unsaid")
         self.assertEqual({u.key: u.verdict for u in page.units}, {LIST: Verdict.OK, REC: Verdict.STALE})
 
     def test_R04_force_a_lapsed_mark_or_a_new_break_goes(self) -> None:
@@ -265,14 +266,14 @@ class R04Marks(Case):
         kit.rebuild(captured(no_heading(html_v2())))                       # the list stopped reading too
         self.assertEqual(self.server.rescan_bodies[-1]["units"], [LIST, REC], "the marked unit goes along")
 
-    def test_R04_the_mark_leaves_the_unit_out_of_the_page_verdict(self) -> None:
+    def test_R04_the_mark_softens_the_page_verdict(self) -> None:
         kit = self.kit(auto_replace=AutoReplace.ALWAYS)
         at = self.mark(kit)
         marked = self.current(kit)
         plain = copy.deepcopy(marked)
         plain["meta"]["baseline"]["units"]["rec_0"].pop("unrepaired_at")
         for html, with_mark, without in ((html_v1(), Verdict.OK, Verdict.OK),
-                                         (no_heading(html_v1()), Verdict.OK, Verdict.STALE),
+                                         (no_heading(html_v1()), Verdict.DEGRADED, Verdict.STALE),
                                          (html_v2(), Verdict.STALE, Verdict.STALE)):   # the list broke too
             a, b = kit.read(html, URL, map=marked), kit.read(html, URL, map=plain)
             self.assertEqual((a.verdict, b.verdict), (with_mark, without))

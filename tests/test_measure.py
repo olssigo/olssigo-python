@@ -110,7 +110,8 @@ class K29TheMaterialLeaves(Case):
         self.kit(auto_replace=True).rebuild(captured(html_v2(), raw=raw(), element_count=3405))
         body = self.server.rescan_bodies[-1]
         self.assertEqual(set(body) - {"model"},
-                         {"map_id", "url", "nodes", "hidden_nodes", "viewport", "scroll", "material", "units"})
+                         {"map_id", "url", "nodes", "hidden_nodes", "viewport", "scroll", "material", "units",
+                          "accept_added"})
         outside = json.dumps({k: v for k, v in body.items() if k != "material"})
         self.assertNotIn("rendered_elements", outside)
         self.assertNotIn("element_count", outside)

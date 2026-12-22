@@ -28,6 +28,8 @@ FORMAT = "olssigo.read/1"
 MAP_FORMAT = "olssigo-map"
 #: Failures that mean nothing of the unit is on the page.
 _NOTHING = {"list_not_found", "no_records", "record_not_found"}
+#: A unit with one of these reads the page.
+_READS = ("ok", "degraded")
 
 
 class Node(dict):
@@ -184,6 +186,13 @@ def unrepaired_at(set_ids: Iterable[Any], baselines: Mapping[str, Any]) -> Optio
     return utc_text(max(found)) if found else None
 
 
+def replaces_of(set_ids: Iterable[Any], baselines: Mapping[str, Any]) -> Optional[str]:
+    """The key of the unit this one took the place of (`replaces` of its sets' baselines) — a rebuild added it because
+    it could not fix that one; None for any other unit."""
+    keys = (b.get("replaces") for b in (baselines.get(i) for i in set_ids) if isinstance(b, Mapping))
+    return next((k for k in keys if isinstance(k, str) and k), None)
+
+
 def only_units(raw: Mapping[str, Any], keys: Iterable[str]) -> Dict[str, Any]:
     """A copy of the map with only the units `keys` (list keys): its other lists and single records, and their
     baselines (`meta.baseline.units.<set>`), dropped — so the verdict, reasons, advice, rows and pagers come from
@@ -273,8 +282,8 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
       means the HTML came whole. Nothing else of them is read.
     - `rules`: what counts (`core`) and which fields are on (`Rules`) — fields are switched on a copy of the map.
 
-    A unit a rebuild could not fix (`unrepaired_at`) keeps its own verdict, but the page's comes from the other units
-    — all of them marked: from them all.
+    A unit a rebuild could not fix (`unrepaired_at`) keeps its own verdict. While it does not read, the page's comes
+    from the other units but is `degraded` at best, with `needs_rescan` (`_Units.page_word`).
     """
     raw = _raw_map(the_map)
     _check_version(raw)
@@ -298,7 +307,7 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
         units.read(unit)
     if not list_headers:
         units.read_without.append("list_headers")
-    verdict = response_word or units.page_word()
+    verdict, needs_rescan = (response_word, False) if response_word else units.page_word()
     needs_browser = not rendered and units.needs_browser(scripts)
     if needs_browser and elsewhere is not None and units.nothing_everywhere and False not in units.raw_flags \
             and _found_in(page, elsewhere()):
@@ -313,13 +322,16 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
     result = Result(_node({
         "format": FORMAT, "sdk": _sdk_version(),
         "page": {"url": page.url, "map_id": units.map_id, "same_page": same, "page_no": page_no, "verdict": verdict,
-                 "needs_browser": needs_browser, "vendors_seen": vendors, "read_without": units.read_without,
+                 "needs_browser": needs_browser,
+                 "needs_rescan": needs_rescan and not needs_browser and verdict in ("degraded", "stale"),
+                 "vendors_seen": vendors, "read_without": units.read_without,
                  "challenge_marks": challenge_marks(page.doc)},
         "lists": units.lists, "records": units.records,
     }))
     dict.__setitem__(result, "_flat", units.flat)
     dict.__setitem__(result, "_roles", units.roles)
     dict.__setitem__(result, "_places", units.places)
+    dict.__setitem__(result, "_fit", response_word or units.fit_word())
     for event in units.events(page.url, map_page, same, new_vendors, verdict):
         emit(handler, event)
     return result
@@ -371,7 +383,10 @@ class _Units:
         self.viewport = (map_page.get("identity") or {}).get("viewport") \
             if isinstance(map_page.get("identity"), Mapping) else None
         self.words: List[str] = []
+        self.keys: List[str] = []
         self.marked: List[bool] = []                # per unit: a rebuild could not fix it (`unrepaired_at`)
+        self.replaces: List[Optional[str]] = []     # per unit: the unit it took the place of (`replaces`)
+        self.has_core: List[bool] = []              # per unit: it has a core field
         self.warnings: List[Event] = []
         self.raw_flags: List[Any] = []
         self.nothing_everywhere = True
@@ -385,8 +400,13 @@ class _Units:
         single = unit.kind == "record"
         word, problems, outside, unit_core, unit_bases, unit_counts = self._judge(unit, run, table, single)
         marked = unrepaired_at([s.id for s in unit.sets], self.baselines)
+        replaces = replaces_of([s.id for s in unit.sets], self.baselines)
+        self.keys.append(unit.key)
         self.words.append(word)
         self.marked.append(marked is not None)
+        self.replaces.append(replaces)
+        self.has_core.append(self.core is not None and any(f["key"] in self.core.fields
+                                                           for s in unit.sets for f in s.fields))
         if table.get("error_kind") not in _NOTHING:
             self.nothing_everywhere = False
         rows = table.get("rows") or []
@@ -399,12 +419,12 @@ class _Units:
         if single:
             values = {f["key"]: rows[0].get(f["key"]) for f in unit.sets[0].fields} if rows else None
             self.records.append({"key": unit.key, "name": _unit_name(run, self.headers), "verdict": word,
-                                 **judged, "unrepaired_at": marked,
+                                 **judged, "unrepaired_at": marked, "replaces": replaces,
                                  "row": {"fields": values, "actions": (table.get("row_actions") or [[]])[0]}
                                  if rows else None,
                                  "signals": signals})
             return
-        self._list(unit, run, table, rows, word, judged, signals, marked)
+        self._list(unit, run, table, rows, word, judged, signals, marked, replaces)
 
     def _judge(self, unit: Any, run: Any, table: Mapping[str, Any], single: bool) -> Tuple[
             str, List[Problem], List[Problem], List[str], List[Dict[str, Any]], List[Optional[int]]]:
@@ -448,13 +468,33 @@ class _Units:
         applied = [] if core is None else sorted(core.fields) + sorted(a.value for a in core.areas)
         return self.response_word or worst(unit_words), problems, outside, applied, unit_bases, unit_counts
 
-    def page_word(self) -> str:
-        """The page's word: the worst of the units with no mark (`unrepaired_at`) — every unit marked: of them all."""
+    def page_word(self) -> Tuple[str, bool]:
+        """The page's word, and whether a unit no rebuild could fix is missing from it (`needs_rescan`).
+
+        The word is the worst of the units, but a marked one (`unrepaired_at`) that does not read makes the page
+        `degraded`, not `stale` — the rest can be used, and the page is not whole. Two do not count: a unit that
+        replaced one that reads again and does not read itself, and a marked one with no core field while another unit
+        has one. No unit left to count: the worst of them all."""
+        reading = {k for k, w in zip(self.keys, self.words, strict=True) if w in _READS}
+        counted: List[str] = []
+        missing = False
+        for word, marked, replaces, core in zip(self.words, self.marked, self.replaces, self.has_core, strict=True):
+            if word in _READS or not (marked or replaces in reading):
+                counted.append(word)
+            elif replaces not in reading and word == "stale" and (core or not any(self.has_core)):
+                missing = True
+        if not counted:
+            return worst(self.words), missing
+        return worst(counted + ["degraded"] if missing else counted), missing
+
+    def fit_word(self) -> str:
+        """How well the map itself fits the page, for choosing among a page's maps: the worst of the units with no
+        mark — every unit marked: of them all."""
         steady = [w for w, m in zip(self.words, self.marked, strict=True) if not m]
         return worst(steady if steady else self.words)
 
     def _list(self, unit: Any, run: Any, table: Mapping[str, Any], rows: List[Dict[str, Any]], word: str,
-              judged: Mapping[str, Any], signals: Any, marked: Optional[str]) -> None:
+              judged: Mapping[str, Any], signals: Any, marked: Optional[str], replaces: Optional[str]) -> None:
         if unit.visible_only and "visible_only" not in self.read_without:
             self.read_without.append("visible_only")
         fields = [f for s in unit.sets for f in s.fields]
@@ -474,7 +514,7 @@ class _Units:
                                                   "href": box.meta.get(f"_list_href{sfx}")}
             boxes.append({"id": box.identity, "headers": head, "rows": box_rows})
         self.lists.append({"key": unit.key, "name": _unit_name(run, self.headers), "verdict": word,
-                           **judged, "unrepaired_at": marked,
+                           **judged, "unrepaired_at": marked, "replaces": replaces,
                            "boxes": boxes, "pagination": _pagination(unit, table, self.page.url),
                            "links_not_addresses": not_addresses, "signals": signals})
 

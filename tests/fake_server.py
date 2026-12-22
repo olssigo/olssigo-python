@@ -16,7 +16,9 @@ It keeps pages, their maps, groups and page → group relations in memory and an
   decline, and revert. A candidate is built whole when every unit the map reads is in `units`; else only those units
   are fixed — a unit not in `units` stays as it was (`kept`), one in `units` whose key the built map has is taken from
   it (`repaired`), and one it has not — or named in `without` (state: `?without=a,b`; adopt: the body) — stays as it
-  was with `unrepaired_at` (`unrepaired`). The state says which (`units`).
+  was with `unrepaired_at` (`unrepaired`). The state says which (`units`). With `accept_added` in the submit, a unit of
+  the built map whose baseline names an `unrepaired` one (`replaces`) is added after them — unless named in `without` —
+  and the state lists it (`added`).
 
 Each page keeps up to `per_page` extractions; every line carries `spares` (the other live ones, newest first).
 Failures are injected per request (`fail`), or the whole server is stopped. Every `start()` points the SDK's cache
@@ -129,6 +131,7 @@ class FakeServer:
         #: — None leaves it queued until the test calls `finish_rescan`.
         self.rescan_builder: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Optional[Dict[str, Any]]]] = None
         self.rescan_dedupe = True                        # same page while one is open or just finished → same id
+        self.says_added = True                           # False: a server that does not name what it added
         #: The account's switch "Allow the SDK to rebuild maps" (the API key page). The real default is off; the tests
         #: here are about rebuilding, so it starts on — False answers every write door 403 `rescans_off`.
         self.rescans_on = True
@@ -574,14 +577,34 @@ class FakeServer:
                     bases[i] = base
                 if k in readable:
                     marks[k] = "unrepaired" if k in units else "kept"
+        for part, k, unit, unit_bases in self._offered(r):
+            if k not in without and all(marks.get(b.get("replaces")) == "unrepaired" for b in unit_bases.values()):
+                out["extract"][part].append(json.loads(json.dumps(unit)))
+                bases.update(json.loads(json.dumps(unit_bases)))
         return out, marks
+
+    @staticmethod
+    def _offered(r: Dict[str, Any]) -> List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]]:
+        """The units of the built map that replace a unit of the previous one: (part, key, unit, baselines)."""
+        if not r["body"].get("accept_added") or not r["map"]:
+            return []
+        known = (r["map"]["meta"].get("baseline") or {}).get("units") or {}
+        out = []
+        for part in ("lists", "records"):
+            for unit in (r["map"].get("extract") or {}).get(part) or []:
+                ids = [st["set_id"] for st in unit["sets"]] if part == "lists" else [unit["record_id"]]
+                mine = {i: known.get(i) or {} for i in ids}
+                if any(b.get("replaces") for b in mine.values()):
+                    out.append((part, unit["key"], unit, mine))
+        return out
 
     def _rescan_state(self, rid: str, without: Optional[str] = None) -> Tuple[int, Dict[str, str], Any]:
         r = self.rescans.get(rid)
         if r is None:
             return 404, {}, {"code": "not_found"}
         left = tuple(k for k in (without or "").split(",") if k)
-        if without is not None and (not left or any(k not in (r.get("units") or []) for k in left)):
+        if without is not None and (not left or any(
+                k not in (r.get("units") or []) + [k for _, k, _, _ in self._offered(r)] for k in left)):
             return 422, {}, {"code": "validation_failed", "detail": {"field": "without"}}
         if r["status"] == "queued" and self.rescan_builder is not None:
             line = self.pages[r["page_key"]]
@@ -600,6 +623,9 @@ class FakeServer:
             if left and marks is None:
                 return 422, {}, {"code": "validation_failed", "detail": {"field": "without"}}
             answer.update(map=built, units=marks, candidate_hash=self.hash_of(built))
+            if self.says_added:
+                have = {u.get("key") for p in ("lists", "records") for u in built["extract"][p]}
+                answer["added"] = [k for _, k, _, _ in self._offered(r) if marks is not None and k in have]
             self.served_hashes.append(answer["candidate_hash"])
         return 200, {}, answer
 

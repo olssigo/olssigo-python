@@ -108,11 +108,12 @@ class RebuildUnit(_Text):
     KEPT = "kept"                            # it read the page — the map's unit as it was
     FIXED = "fixed"                          # it was broken; the rebuild found it again
     UNFIXED = "unfixed"                      # it was broken and the rebuild could not fix it — `unfixed_since`
+    ADDED = "added"                          # new: it took the place of an unfixed one — `unit.replaces`
 
 
 class LeftOutReason(_Text):
-    """`result.left_out[key]`: why the check left a unit's fix out (it stays unfixed)."""
-    NOT_READ = "not_read"                    # the fixed unit still does not read the captured page
+    """`result.left_out[key]`: why the check left a unit's fix out (it stays unfixed), or an added unit."""
+    NOT_READ = "not_read"                    # the fixed or added unit does not read the captured page
     CORE_LOST = "core_lost"                  # `Adopt.IF_CORE_KEPT` and the fix drops a core field key
 
 
