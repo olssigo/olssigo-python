@@ -268,8 +268,9 @@ def key_of(page, row):
 | `no_map` | this SDK has no map it reads for the page: its file could not be downloaded (`map_not_loaded`), or it is newer than this SDK reads (`map_too_new`) and no spare is older | `pages.refresh()`, or `pip install -U olssigo` |
 
 `gone`, `unavailable` and `moved` are told from the response first; then the verdict table decides, the same as the
-extension. A unit's verdict is the worst of its problems; the page's is the worst of its units' — leaving out units a
-rebuild could not fix (when every unit is such a unit, of them all).
+extension. A unit's verdict is the worst of its problems; the page's is the worst of its units'. A unit a rebuild
+could not fix makes the page `degraded` at worst while another unit reads —
+[Units a rebuild could not fix](#units-a-rebuild-could-not-fix).
 
 ## Problems
 
@@ -382,8 +383,8 @@ nor `unit.fields`. A rebuilt map is switched again on its next read. `page.scan`
 ### Reading only some units
 
 `page.read(…, units=[…])` reads only the units given; the others are left out of everything the read gives. It is for
-units of no use to you at all — a side list, a promo box. A part that comes and goes is read, not left out: a unit a
-rebuild could not fix is left out of the verdict already, and its rows come back with the part.
+units of no use to you at all — a side list, a promo box. A part that comes and goes is read, not left out: once a
+rebuild could not fix it, the page is `degraded` while it is missing, not `stale`, and its rows come back with it.
 
 Choose before reading, from `page.scan.units`, by a rule that holds for every map — not by keys written in your code:
 
@@ -703,7 +704,7 @@ either.
 | `Adopt` | `RebuildRules(adopt=…)` | `NEVER` · `ALWAYS` · `IF_CORE_KEPT` |
 | `RebuildStatus` | `result.status` | `ADOPTED` · `READY` · `REJECTED` · `SKIPPED` · `FAILED` · `PENDING` |
 | `RebuildReason` | `result.reason` · `reading.rebuild_skip.reason` · `RevertRefused.reason` | the table above, and for a revert `NOT_SDK_MAP` · `NOT_FOUND` · `NO_MAP` |
-| `RebuildUnit` · `LeftOutReason` | `result.units[key]` · `result.left_out[key]` | `KEPT` · `FIXED` · `UNFIXED` · `NOT_READ` · `CORE_LOST` |
+| `RebuildUnit` · `LeftOutReason` | `result.units[key]` · `result.left_out[key]` | `KEPT` · `FIXED` · `UNFIXED` · `ADDED` · `NOT_READ` · `CORE_LOST` |
 | `EventKind` | `event.kind` | the table above |
 | `MapRole` | `reading.map_role` | `CURRENT` · `SPARE` |
 | `RobotsState` | `hints.robots` | `ALLOWED` · `DISALLOWED` · `UNKNOWN` |

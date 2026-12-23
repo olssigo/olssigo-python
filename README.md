@@ -137,7 +137,7 @@ compare equally:
 | `Verdict` | `reading.verdict` · `unit.verdict` | `OK` · `DEGRADED` · `STALE` · `NEEDS_BROWSER` · `BLOCKED` · `GONE` · `UNAVAILABLE` · `MOVED` · `NO_MAP` |
 | `ProblemKind` · `Area` | `problem.kind` · `problem.area` | e.g. `FIELD_MISS` · `FIELDS_EMPTY` · `NO_RECORDS` · `PAGER_GONE` — every kind is in the guide |
 | `RebuildStatus` · `RebuildReason` | `result.status` · `result.reason` · `rebuild_skip.reason` | below |
-| `RebuildUnit` · `LeftOutReason` | `result.units[key]` · `result.left_out[key]` | `KEPT` · `FIXED` · `UNFIXED` · `NOT_READ` · `CORE_LOST` |
+| `RebuildUnit` · `LeftOutReason` | `result.units[key]` · `result.left_out[key]` | `KEPT` · `FIXED` · `UNFIXED` · `ADDED` · `NOT_READ` · `CORE_LOST` |
 | `Adopt` · `SmallImages` | `RebuildRules(adopt=…)` · `FieldRules(small_images=…)` | below |
 | `UnitKind` · `EventKind` | `scan.units[].kind` · `event.kind` | `LIST` · `RECORD` · every event in the guide |
 
