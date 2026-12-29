@@ -6,9 +6,9 @@
 Turn on "Allow the SDK to make and rebuild maps" in the console's API key page first — each map costs what a scan
 costs. For a few sites the browser extension is easier: you see what a map holds as you scan.
 
-Each address is opened and sent once. The map is made on the server, in a minute or so, and the script does not wait for
-it: run it again — by hand or on a schedule — and it says what became of the addresses it sent, and has the new maps to
-read. To add a site, add a line. The browser opens only for an address that has no map and is not being made.
+Each address is opened and sent once. The map is made on the server, in half a minute or so, and the script does not
+wait for it: run it again — by hand or on a schedule — and it says what became of the addresses it sent, and has the new
+maps to read. To add a site, add a line. The browser opens only for an address that has no map and is not being made.
 
 Everything below is decided by the values of the results — the log says the same for people.
 """

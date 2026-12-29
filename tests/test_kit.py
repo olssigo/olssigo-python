@@ -657,10 +657,16 @@ class R03NoIdentityModule(unittest.TestCase):
         events.extend(Olssigo(KEY, base_url="http://127.0.0.1:9").read(html, URL, map=the_map).events)
 
 
+def pages_of_the_docs() -> List[str]:
+    """The README and the other pages beside it, and docs/."""
+    return sorted(os.path.join(at, n) for at in (PROJECT, os.path.join(PROJECT, "docs")) for n in os.listdir(at)
+                  if n.endswith(".md"))
+
+
 class R04DocsHaveNoRowIdentity(unittest.TestCase):
 
     def test_R04_readme_examples_docs(self) -> None:
-        paths = sorted(os.path.join(PROJECT, n) for n in os.listdir(PROJECT) if n.endswith(".md"))   # README and docs
+        paths = pages_of_the_docs()
         folder = os.path.join(PROJECT, "examples")
         paths += [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if n.endswith(".py")]
         for path in paths:
@@ -728,8 +734,11 @@ class T24PublicNames(unittest.TestCase):
         words = set()
         for name in self.CONSTANTS:
             words |= {m.value for m in getattr(olssigo, name)}
-        with open(os.path.join(PROJECT, "README.md"), encoding="utf-8") as handle:
-            codes = [("README.md", c) for c in re.findall(r"```python\n(.*?)```", handle.read(), re.S)]
+        codes = []
+        docs = os.path.join(PROJECT, "docs")
+        for path in [os.path.join(PROJECT, "README.md"), *(p for p in pages_of_the_docs() if p.startswith(docs))]:
+            with open(path, encoding="utf-8") as handle:
+                codes += [(os.path.basename(path), c) for c in re.findall(r"```python\n(.*?)```", handle.read(), re.S)]
         folder = os.path.join(PROJECT, "examples")
         for name in sorted(os.listdir(folder)):
             if name.endswith(".py"):

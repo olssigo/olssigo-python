@@ -1,5 +1,5 @@
-"""The examples and every Python block of the README run — each against the fake server, with stand-ins for what the
-user's script has (`requests`, Scrapy, Playwright, httpx). No network."""
+"""The examples and every Python block of the README, docs/ and the skill run — each against the fake server, with
+stand-ins for what the user's script has (`requests`, Scrapy, Playwright, httpx). No network."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import tempfile
+import textwrap
 import types
 import unittest
 from typing import Any, Dict, List
@@ -527,22 +528,34 @@ class Examples(WithServer):
         self.assertEqual(alerts, [], "no warning-level event")
 
 
-GUIDE = os.path.join(SDK, "docs", "guide.md")
+DOCS = os.path.join(SDK, "docs")
+DOCS_PAGES = [os.path.join(DOCS, name) for name in sorted(os.listdir(DOCS)) if name.endswith(".md")]
+#: What a coding agent reads about the SDK.
+SKILL = os.path.join(SDK, "skills", "olssigo", "SKILL.md")
 
 
-def guide_blocks(section: str) -> List[str]:
-    """The ```python blocks of one `## section` of the guide."""
-    with open(GUIDE, encoding="utf-8") as handle:
+def blocks_of(path: str, section: str = "") -> List[str]:
+    """The ```python blocks of a page of the docs, or of one `## section` of it."""
+    with open(path, encoding="utf-8") as handle:
         text = handle.read()
-    part = text.split(f"\n## {section}\n", 1)[1].split("\n## ", 1)[0]
-    return re.findall(r"```python\n(.*?)```", part, re.S)
+    if section:
+        text = text.split(f"\n## {section}\n", 1)[1].split("\n## ", 1)[0]
+    return [textwrap.dedent(block) for block in re.findall(r"^ *```python\n(.*?)^ *```", text, re.M | re.S)]
 
 
-class GuidePaging(WithServer):
-    """PG-10 — the guide's Paging blocks, in order, in one namespace."""
+def headings(path: str) -> List[str]:
+    """The anchors GitHub gives the headings of a page."""
+    with open(path, encoding="utf-8") as handle:
+        text = re.sub(r"```.*?```", "", handle.read(), flags=re.S)
+    return [re.sub(r"[^\w\- ]", "", line).strip().lower().replace(" ", "-")
+            for line in re.findall(r"^#+ (.+)$", text, re.M)]
+
+
+class DocsPaging(WithServer):
+    """PG-10 — the Paging blocks of docs/fetching.md, in order, in one namespace."""
 
     def test_the_paging_blocks_run(self) -> None:
-        blocks = guide_blocks("Paging")
+        blocks = blocks_of(os.path.join(DOCS, "fetching.md"), "Paging")
         self.assertEqual(len(blocks), 3)
         (page,) = self.olssigo().group("grp_...")
         asked: List[str] = []
@@ -554,15 +567,15 @@ class GuidePaging(WithServer):
         ns: Dict[str, Any] = {"page": page, "requests": sys.modules["requests"], "save": self.saved.extend}
         for i, block in enumerate(blocks):
             with self.subTest(block=i):
-                exec(compile(block, f"guide.md Paging block {i}", "exec"), ns)   # noqa: S102 — our own guide
+                exec(compile(block, f"fetching.md Paging block {i}", "exec"), ns)   # noqa: S102 — our own docs
         self.assertEqual(len(self.saved), 3, "page 1's rows")
         self.assertEqual(asked[:2], [URL, "https://board.example/list?p=2"], "next_page followed")
         self.assertEqual(ns["addresses"], [f"https://board.example/list?p={n}" for n in (1, 2, 3)])
         self.assertEqual(asked[-2:], [URL + "?page=2", URL + "?page=3"])
 
 
-class GuideCookies(WithServer):
-    """The guide's "Pages that need your cookies": a page whose list the scan did not find in the plain HTML."""
+class DocsCookies(WithServer):
+    """docs/fetching.md, "Pages that need your cookies": a page whose list the scan did not find in the plain HTML."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -572,9 +585,9 @@ class GuideCookies(WithServer):
         (self.page,) = self.olssigo().group("grp_...", rules=Rules(rebuild=RebuildRules()))
 
     def test_the_cookies_block_runs(self) -> None:
-        (block,) = guide_blocks("Pages that need your cookies")
+        (block,) = blocks_of(os.path.join(DOCS, "fetching.md"), "Pages that need your cookies")
         ns: Dict[str, Any] = {"page": self.page, "requests": sys.modules["requests"], "cookies": {"session": "1"}}
-        exec(compile(block, "guide.md cookies block", "exec"), ns)   # noqa: S102 — our own guide
+        exec(compile(block, "fetching.md cookies block", "exec"), ns)   # noqa: S102 — our own docs
         self.assertEqual((ns["reading"].verdict, len(ns["reading"].rows())), (Verdict.OK, 3))
 
     def test_a_sign_in_form_at_the_same_address(self) -> None:
@@ -589,11 +602,48 @@ class GuideCookies(WithServer):
         self.assertEqual(self.page.read(Response("https://board.example/login", SIGN_IN)).verdict, Verdict.MOVED)
 
 
-class GuideNames(unittest.TestCase):
-    """The guide's table of names has every status and reason a build can give."""
+class DocsLinks(unittest.TestCase):
+    """Every link of the README, docs/ and the skill to a page of ours reaches it, and its heading."""
+
+    def test_links(self) -> None:
+        ours = re.compile(r"https://(github|raw\.githubusercontent)\.com/olssigo/olssigo-python/((blob|tree)/)?main/")
+        for path in [README, SKILL, *DOCS_PAGES]:
+            with open(path, encoding="utf-8") as handle:
+                text = re.sub(r"```.*?```|`[^`\n]*`", "code", handle.read(), flags=re.S)
+            links = re.findall(r"\]\(([^)\s]+)\)|^\[[^\]]+\]: (\S+)$", text, re.M)
+            names = set(re.findall(r"^\[([^\]]+)\]: \S+$", text, re.M))
+            self.assertEqual(set(re.findall(r"\]\[([a-z]+)\]", text)), names, os.path.basename(path))
+            for link in ("".join(found) for found in links):
+                here = os.path.dirname(path)
+                if ours.match(link):
+                    link, here = ours.sub("", link), SDK
+                elif "://" in link:
+                    continue
+                name, _, heading = link.partition("#")
+                target = os.path.normpath(os.path.join(here, name)) if name else path
+                with self.subTest(os.path.basename(path), link=link):
+                    self.assertTrue(os.path.exists(target))
+                    if heading:
+                        self.assertIn(heading, headings(target))
+
+
+class Skill(unittest.TestCase):
+    """The skill has the head that tools reading skills look for (agentskills.io)."""
+
+    def test_the_head(self) -> None:
+        with open(SKILL, encoding="utf-8") as handle:
+            head = handle.read().split("---\n")[1]
+        fields = dict(line.split(": ", 1) for line in head.splitlines())
+        self.assertEqual(fields["name"], os.path.basename(os.path.dirname(SKILL)))
+        self.assertLessEqual(len(fields["description"]), 1024)
+        self.assertNotIn(": ", fields["description"], "one YAML line without quotes")
+
+
+class DocsNames(unittest.TestCase):
+    """The table of names in docs/reference.md has every status and reason a build can give."""
 
     def test_build_status_and_reason(self) -> None:
-        with open(GUIDE, encoding="utf-8") as handle:
+        with open(os.path.join(DOCS, "reference.md"), encoding="utf-8") as handle:
             lines = handle.read().splitlines()
         for names in (BuildStatus, BuildReason):
             with self.subTest(names.__name__):
@@ -601,38 +651,61 @@ class GuideNames(unittest.TestCase):
                 self.assertEqual(set(re.findall(r"`([A-Z_]+)`", line)), {name.name for name in names})
 
 
-def readme_blocks() -> List[str]:
-    with open(README, encoding="utf-8") as handle:
-        return re.findall(r"```python\n(.*?)```", handle.read(), re.S)
+class DocsRun(WithServer):
+    """Every ```python block of the README and of each page of docs/, in order, in one namespace per page with the names
+    a script around them has."""
 
-
-class Readme(WithServer):
-    """Every ```python block of the README, in order, in one namespace with the names a script around them has."""
-
-    def test_every_block_runs(self) -> None:
-        blocks = readme_blocks()
-        self.assertGreaterEqual(len(blocks), 8)
+    def run_page(self, path: str, robots: RobotsState = RobotsState.DISALLOWED) -> Dict[str, Any]:
         logger = logging.getLogger("olssigo")
         before = list(logger.handlers)
         self.addCleanup(lambda: setattr(logger, "handlers", before))
-        response = Response(URL, html_v1())
-        ns: Dict[str, Any] = {"url": URL, "html": html_v1(), "save": self.saved.extend, "tab": self.tab,
-                              "requests": sys.modules["requests"], "response": response,
-                              "MySlackHandler": logging.NullHandler}
-        for i, block in enumerate(blocks):
+        self.server.add_group("grp_aaa...", "News")
+        self.server.add_group("grp_bbb...", "Notices")
+        self.server.build_maker = lambda body: map_v1()
+        olssigo = self.olssigo()
+        rules = Rules(core=("text",))
+        pages = olssigo.group("grp_...", rules=rules)
+        page = next(p for p in pages if p.url == URL)
+        ns: Dict[str, Any] = {
+            "url": URL, "html": html_v1(), "response": Response(URL, html_v1()), "tab": self.tab, "rules": rules,
+            "requests": sys.modules["requests"], "save": self.saved.extend, "cookies": {"session": "1"},
+            "olssigo": olssigo, "pages": pages, "page": page, "reading": page.read(html_v1()),
+            "urls": ["https://a.example/1"], "news_urls": ["https://a.example/2"], "notice_urls": [URL]}
+        for i, block in enumerate(blocks_of(path)):
             if "should_rebuild" in block:
                 self.tab.html = self.tab.capture_html = html_v2()         # the site changed its layout
-            with self.subTest(block=i, first_line=block.splitlines()[0]), contextlib.redirect_stdout(io.StringIO()):
-                exec(compile(block, f"README.md block {i}", "exec"), ns)   # noqa: S102 — our own README
+            with self.subTest(os.path.basename(path), block=i, first_line=block.splitlines()[0]), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch("time.sleep", lambda seconds: self.server.make_builds()), \
+                    mock.patch("olssigo.check_robots", lambda url: RobotsCheck(robots, "Disallow: /")):
+                exec(compile(block, f"{os.path.basename(path)} block {i}", "exec"), ns)   # noqa: S102 — our own docs
+        return ns
+
+    def test_the_readme(self) -> None:
+        ns = self.run_page(README)
         self.assertTrue(self.saved, "the first block saved the rows")
-        self.assertIn(ns["reading"].verdict, ("ok", "stale"))
-        self.assertIn(ns["result"].status, ("ready", "adopted", "rejected"), "the rebuild block rebuilt")
+        self.assertEqual([b["url"] for b in self.server.build_bodies], ["https://example.com/news",
+                                                                        "https://example.com/board?code=notice"])
+        self.assertIn(ns["result"].status, ("ready", "adopted", "rejected", "pending"), "the rebuild block rebuilt")
         self.assertEqual(len(self.server.rescan_bodies), 1, "one rebuild")
-        self.assertEqual(len(ns["readings"]), 1, "the asyncio block read the group")
+
+    def test_every_page_of_the_docs(self) -> None:
+        for path in DOCS_PAGES:
+            ns, name = self.run_page(path), os.path.basename(path)
+            if name == "loading.md":
+                self.assertEqual(len(ns["readings"]), 1, "the asyncio block read the group")
+            if name == "first-maps.md":
+                self.assertEqual([b["url"] for b in self.server.build_bodies], ["https://a.example/1"])
+
+    def test_the_skill(self) -> None:
+        with mock.patch.dict(os.environ, {"OLSSIGO_API_KEY": PLACEHOLDER_KEY}):
+            self.run_page(SKILL, RobotsState.ALLOWED)
+        self.assertEqual([b["url"] for b in self.server.build_bodies], ["https://a.example/1"])
+        self.assertEqual(len(self.server.rescan_bodies), 1, "one rebuild")
 
     def test_the_first_block_is_the_loop(self) -> None:
         """The first block is the user's loop over a group's pages, each read with its own map."""
-        first = readme_blocks()[0]
+        first = blocks_of(README)[0]
         self.assertIn('olssigo.group("grp_..."', first)
         self.assertIn("for page in pages:", first)
         self.assertIn("page.read(", first)

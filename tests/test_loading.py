@@ -329,7 +329,8 @@ class L13Docs(unittest.TestCase):
 
     def test_L13_readme_examples_docs(self) -> None:
         root = PROJECT
-        paths = sorted(os.path.join(root, n) for n in os.listdir(root) if n.endswith(".md"))
+        paths = sorted(os.path.join(at, n) for at in (root, os.path.join(root, "docs")) for n in os.listdir(at)
+                       if n.endswith(".md"))
         folder = os.path.join(root, "examples")
         paths += [os.path.join(folder, n) for n in sorted(os.listdir(folder)) if n.endswith(".py")]
         for path in paths:
@@ -338,10 +339,10 @@ class L13Docs(unittest.TestCase):
             with self.subTest(os.path.basename(path)):
                 self.assertNotIn("Olssigo(group=", text.replace(" ", ""))
                 self.assertNotRegex(text, r"Olssigo\([^)]*\bgroup=")
-        with open(os.path.join(root, "README.md"), encoding="utf-8") as handle:
-            readme = handle.read()
-        self.assertIn("| Requests to Olssigo |", readme)
-        self.assertIn("~/.olssigo", readme)
+        with open(os.path.join(root, "docs", "loading.md"), encoding="utf-8") as handle:
+            loading = handle.read()
+        self.assertIn("## Requests to Olssigo", loading)
+        self.assertIn("~/.olssigo", loading)
 
 
 if __name__ == "__main__":
