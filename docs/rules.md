@@ -75,7 +75,8 @@ nor `unit.fields`. A rebuilt map is switched again on its next read. `page.scan`
 units of no use to you at all — a side list, a promo box. Do not leave out a part that comes and goes: once a
 rebuild could not fix it, the page is `degraded` while it is missing, not `stale`, and its rows come back with it.
 
-To drop a list for good, turn it off in the dashboard: no code is needed. For one page, pick the list by its name:
+To drop a list for good, turn it off in the dashboard: no code is needed. To read one list of one page,
+name it in the dashboard, and pick it by that name:
 
 ```python
 notices = [unit for unit in page.scan.units if unit.name == "Notice"]
@@ -129,7 +130,7 @@ for unit in page.scan.units:                       # no request
 
 | `ScanUnit.` | |
 |---|---|
-| `key` · `kind` · `name` | the unit's key in this map · `UnitKind.LIST` or `RECORD` (a single record) · its name (renamed in the extension, else its header) |
+| `key` · `kind` · `name` | the unit's key in this map · `UnitKind.LIST` or `RECORD` (a single record) · the name you gave it in the dashboard, else None. (The header the page shows for it is in the rows, as `_list_name`.) |
 | `fields` | per field a dict: `key` · `type` · `attr` · `many` · `pair` · `off` · `off_by` · `role` · `fill_scan` · `hidden_scan` · `same_in_all` · `image_size` |
 | `columns` | the keys of its rows, in order (a list with several layouts gives each row only its own layout's fields; `columns` holds them all) |
 | `expected_records` · `expected_boxes` | records and boxes at the scan |

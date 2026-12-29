@@ -22,8 +22,8 @@ LAST = {}                                                      # site → when i
 
 
 def fetch(page, tab=None, sleep=time.sleep, browser=None):
-    """The page's HTML — `tab` a browser tab for the pages that need one, `browser` True to use the tab whatever the
-    hints say. None for a page robots.txt disallows."""
+    """What the fetch gave: a response, or the tab. `tab` is a browser tab for the pages that need one, `browser` True
+    to use it whatever the hints say. None for a page robots.txt disallows."""
     hints = page.hints
     if hints.robots == RobotsState.DISALLOWED:                 # the site asks not to — skip it
         sys.stderr.write(f"{page.name or page.id}: robots.txt disallows {page.url} — skipped\n")
@@ -33,7 +33,7 @@ def fetch(page, tab=None, sleep=time.sleep, browser=None):
         sleep(max(0.0, hints.delay - (time.monotonic() - LAST[site])))
     LAST[site] = time.monotonic()
     if not uses_browser(page, tab, browser):
-        return requests.get(page.url, timeout=30).text
+        return requests.get(page.url, timeout=30)
     tab.set_viewport_size(hints.viewport or {"width": 1440, "height": 900})
     if hints.locale:
         tab.set_extra_http_headers({"Accept-Language": ", ".join(hints.locale)})
@@ -43,7 +43,7 @@ def fetch(page, tab=None, sleep=time.sleep, browser=None):
             tab.wait_for_selector(hints.wait_for, timeout=10_000)
         except Exception:                                      # not there: the page may have changed — the read says
             pass
-    return tab.content()
+    return tab
 
 
 def uses_browser(page, tab, browser=None):
@@ -55,13 +55,12 @@ def uses_browser(page, tab, browser=None):
 def read_page(page, tab=None, sleep=time.sleep):
     """Fetch and read one page. When the plain HTML did not do and a browser may, fetch once more with the tab (the
     site's delay still applies) and read that. None for a page robots.txt disallows."""
-    html = fetch(page, tab, sleep=sleep)
-    if html is None:
+    got = fetch(page, tab, sleep=sleep)
+    if got is None:
         return None
-    rendered = uses_browser(page, tab)
-    reading = page.read(html, rendered=rendered)
-    if reading.try_browser and tab is not None and not rendered:
-        reading = page.read(fetch(page, tab, sleep=sleep, browser=True), rendered=True)
+    reading = page.read(got)                                   # the response or the tab: its status and address too
+    if reading.try_browser and tab is not None and got is not tab:
+        reading = page.read(fetch(page, tab, sleep=sleep, browser=True))
     return reading
 
 

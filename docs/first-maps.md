@@ -48,7 +48,8 @@ for group, urls in lists.items():
 Opening a page is your browser's, and an address that does not open is its exception: catch it, or the loop stops at that
 address on every run. Open each one in a tab of its own — in Playwright, a tab whose address did not open fails on the next
 one too. And give the capture script a limit: Playwright's `evaluate()` has none, so a page whose own script never ends
-holds the loop. With its asyncio API, `asyncio.wait_for(tab.evaluate(script), 60)` ends the wait.
+holds the loop. With its asyncio API, `asyncio.wait_for(tab.evaluate(script), 60)` ends the wait; its
+sync API has no such limit.
 [`build_from_list.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/build_from_list.py) does all three: it
 is the whole script, for a txt or csv file.
 

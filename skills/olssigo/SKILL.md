@@ -21,7 +21,7 @@ import requests
 from olssigo import Olssigo, Rules
 
 olssigo = Olssigo(api_key=os.environ["OLSSIGO_API_KEY"])     # the SDK reads no environment variable by itself
-pages = olssigo.group("grp_...", rules=Rules(core=("title", "date")))
+pages = olssigo.group("grp_...", rules=Rules(core=("title", "date")))     # names as the maps have them: look first
 
 for page in pages:
     reading = page.read(requests.get(page.url, timeout=30))
@@ -32,29 +32,49 @@ for page in pages:
 
 Fit these lines into the code the user has. Their fetching, retries, delays, schedule and storage stay as they are.
 
+## When the user asks about Olssigo itself
+
+- **To start**, the user installs the extension and signs in ([how][start]), scans each page, puts the pages in a group and
+  copies its ID, and makes an API key. Then `pip install olssigo`.
+- **Cost**: reading uses no credits; making a map does. Every account gets credits each week: [how many][credits].
+- **What leaves the machine**: reading sends nothing. Making a map sends what the page shows, personal details included, but
+  not cookies or what is typed in fields. For an internal page, the user asks its owner first. [More][privacy].
+- **Accuracy**: a model makes the map, so compare the first rows with the page. Measured for the model Hana 1.1, which may not
+  be the one in service: [benchmark].
+- **Not a language model on every page**: a model runs only when a map is made. After that the same map reads the page the
+  same way every time, on the user's machine.
+
+Give no price, limit or accuracy that you have not read at these links.
+
 ## Get these right
 
 - **No selectors or parsers for a page that has a map.** A new site is a new map in the group, and the loop stays the same.
 - **The SDK never fetches the user's pages.** Pass what the fetch gave: a requests, httpx or Scrapy response, a Playwright
   *sync* page or a Selenium driver. Text alone loses the status and the final address. From async Playwright, pass
   `page.read(await tab.content(), url=tab.url, rendered=True)`.
-- **Do not guess field names.** They come from the maps. Look before you choose `core` or make a table:
+- **Fetch with what is there**: the user's own code, or your own browser if you have one, to look at a page. A script that
+  runs without you needs its own: `requests`, or a browser when `page.hints.browser` is True. Install only what is needed.
+- **Do not guess field names.** The maps have them, and enough to make the table from. Look before you write either:
 
   ```python
   for page in pages:
       for unit in page.scan.units:                           # sends nothing
-          print(page.name or page.id, unit.key, unit.expected_records, [f["key"] for f in unit.fields if not f["off"]])
+          print(page.id, page.name, unit.key, unit.expected_records, "links:", unit.link_keys)
+          for f in unit.fields:                              # fill_scan: the share of records that had a value
+              print("  ", f["key"], f["type"], f["fill_scan"], "same in all" if f["same_in_all"] else "", f["off_by"] or "")
   ```
 
 - **A value is on the page but not in the rows**: look at `page.scan` first. The field may be off (`f["off"]`), or be there
   under a name such as `text_3`. [What to check][missing].
-- **`core` is the fields the user cannot do without**, two or three of them. Once it is set, another field that goes empty
-  gives no verdict; it is in `reading.outside_core`.
+- **Only one of a page's lists is wanted**: the user turns the others off in the extension's dashboard. No code changes.
+- **`core` is the fields the user cannot do without**, two or three of them. A page uses the ones its map has. Another field
+  that goes empty gives no verdict; it is in `reading.outside_core`.
 - **A page that no longer reads is a verdict, not an exception.** `reading.rows()` has only what still reads, so save it
   whatever the verdict.
 - **Compare with the constants**, `reading.verdict == Verdict.STALE`, not with text you typed.
-- **A row has no ID.** Choose what makes two rows the same: `link` when it is a real address, else fields that do not
-  change. `list_key` and the `_list…` columns only say which list the row is from.
+- **A row has no ID: make one from values that do not change**, such as `title` + `link`. When the link is missing or the same
+  in every row, `title` + `date`. Never from what changes: view counts, row numbers, `NEW` marks, `list_key`, the `_list…`
+  columns. Choose for each page from what the map shows, keep it under `page.id`, and tell the user what you used.
 - **Loop over the pages, not over a list of addresses.** To go from an address of the user's to its page, use
   `pages.find(url)`. When no page fits the address's query it gives every page on that path, so compare `page.url` too.
 - **Do not make names up.** `Olssigo` has `group()` and `pages()`; before 0.5 it had others (`maps()`, `read()`), so older
@@ -67,7 +87,7 @@ Fit these lines into the code the user has. Their fetching, retries, delays, sch
 | `ok` · `degraded` | use the rows; for `degraded`, show the user `reading.problems` |
 | `stale` | the site changed: the user scans the page again in the extension, or the code rebuilds the map |
 | `needs_browser` | fetch this page with a browser, or with the user's own cookies |
-| `blocked` | tell the user, and wait `reading.retry_after` seconds when it is set |
+| `blocked` | show the user `reading.problems`: too many requests, a refusal, a sign-in or a maintenance screen. Wait `reading.retry_after` seconds when it is set |
 | `gone` · `unavailable` · `moved` | take the page off · try later · check the address or the sign-in |
 | `no_map` | `pages.refresh()`, or upgrade olssigo |
 
@@ -154,6 +174,10 @@ Read the page you need. [By task][docs] · [loading, cache, threads][loading] ·
 [readings, problems][reading] · [rules][rules] · [first maps][first] · [rebuilding][rebuilding] ·
 [constants, events, errors][reference]. What changed: [changelog][changes].
 
+[start]: https://olssigo.com/docs/getting-started.html
+[credits]: https://olssigo.com/docs/plans.html
+[privacy]: https://olssigo.com/docs/data.html
+[benchmark]: https://olssigo.com/blog/hana-1-1-benchmark.html
 [list]: https://raw.githubusercontent.com/olssigo/olssigo-python/main/examples/build_from_list.py
 [docs]: https://raw.githubusercontent.com/olssigo/olssigo-python/main/docs/README.md
 [missing]: https://raw.githubusercontent.com/olssigo/olssigo-python/main/docs/reading.md#a-value-is-on-the-page-but-not-in-the-rows

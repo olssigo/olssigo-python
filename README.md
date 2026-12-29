@@ -42,7 +42,11 @@ Shortened:
 }
 ```
 
-A map holds places, not the page's data. You make one in either of two ways: scan the page with the browser extension, or
+A map holds places, not the page's data. A model makes it, so it can be wrong or incomplete: compare your first rows
+with the page. How often it is right was measured for [Hana 1.1](https://olssigo.com/blog/hana-1-1-benchmark.html); the
+model in service may be newer.
+
+You make a map in either of two ways: scan the page with the browser extension, or
 [send it from code](#maps-from-code).
 
 ## Before you start
@@ -52,12 +56,15 @@ A map holds places, not the page's data. You make one in either of two ways: sca
 2. Open a page you want to read and scan it. Its map is saved to your account. Put the page in a group in
    the extension's dashboard, and take the group's ID (`grp_…`) with **Copy group ID** in the group's **⋯** menu.
 3. Make an API key (`olg_…`) on the [API key](https://olssigo.com/account/api-key.html) page of your account. It is shown
-   once.
+   once. It is a secret: in your own code, read it from the environment.
 4. Install the SDK. Python 3.10+, one dependency (selectolax, an HTML5 parser):
 
 ```
 pip install olssigo
 ```
+
+It does not fetch pages. Fetch with what you already use: requests, httpx, Scrapy, a browser. The examples here use
+requests, and Playwright for pages that need a browser; install either only if you need it.
 
 **What it costs.** Reading uses no credits, however often you read. Making a map does: a scan, a map made from code, a
 rebuild. Every account gets credits each week. [Credits](https://olssigo.com/docs/plans.html) says how many, and what a scan
@@ -89,7 +96,9 @@ for page in pages:                                           # every page in the
 
 `list_key` and the columns starting with `_list` say which list the row is from. The rest are the map's fields. A
 field is named by what it is where the model can tell, and else `text`, `text_2` and so on; rename it in the dashboard, and
-your rows have the new name. A row has no ID of its own: choose what makes two rows the same, such as the link.
+your rows have the new name.
+
+A row has no ID of its own: make one from values that do not change, such as the title and the link.
 
 A value is on the page but not in the rows? See [what to
 check](https://github.com/olssigo/olssigo-python/blob/main/docs/reading.md#a-value-is-on-the-page-but-not-in-the-rows).

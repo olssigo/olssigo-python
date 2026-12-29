@@ -26,21 +26,20 @@ A record with no value in any field is not a row. A list can also name what its 
 even if other fields have values — a widget or a promo box that the record selector also catches drops out this way.
 Fields turned off still count here; their values stay out of the row.
 
-Rows carry no identity. What makes two rows the same is yours to decide — the link column when it holds a real
-address, otherwise the columns that never change (number, title, date). Leave out columns that change on their own,
-such as view counts, or the same post comes back as a new row:
+Rows carry no ID. Make one from values that do not change, such as the title and the link, by the names your map has. When
+the link is missing or the same in every row, use the title and the date. Leave out what changes: view counts, row numbers,
+and `list_key`, which can be a new one after a rescan. Else the same post comes back as a new row:
 
 ```python
 import hashlib
 import json
 
+ID_FIELDS = ("title", "link")                      # values that do not change, by your map's names
+
 
 def key_of(page, row):
-    """Yours: the link when it is a real address, else the columns that never change (not a count like `number`)."""
-    link = row.get("link")
-    stable = link if isinstance(link, str) and link.startswith("http") else json.dumps(
-        {k: v for k, v in row.items() if k not in ("list_key", "number")}, sort_keys=True, ensure_ascii=False)
-    return page.id, row["list_key"], hashlib.sha256(stable.encode("utf-8")).hexdigest()[:16]
+    values = [row.get(name) for name in ID_FIELDS]
+    return page.id, hashlib.sha256(json.dumps(values, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 ```
 
 ## Verdicts
@@ -68,7 +67,7 @@ Look at what the map has for the page. It sends nothing:
 ```python
 for unit in page.scan.units:
     for f in unit.fields:
-        print(unit.name, f["key"], f["off"], f["off_by"])
+        print(unit.key, f["key"], f["off"], f["off_by"])
 ```
 
 | What you see | What it means | What to do |

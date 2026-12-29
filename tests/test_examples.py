@@ -337,10 +337,10 @@ class Examples(WithServer):
         self.server.put("https://board.example/closed", body=closed, group="grp_...")
         pages = {page.url: page for page in self.olssigo(cache=MemoryCache()).group("grp_...")}
         waits: List[float] = []
-        self.assertEqual(mod.fetch(pages[URL], sleep=waits.append), html_v1(), "plain HTTP without a browser")
+        self.assertEqual(mod.fetch(pages[URL], sleep=waits.append).text, html_v1(), "plain HTTP without a browser")
         tab = Tab("<html>rendered</html>")
         js = pages["https://board.example/js"]
-        self.assertEqual(mod.fetch(js, tab, sleep=waits.append), "<html>rendered</html>")
+        self.assertIs(mod.fetch(js, tab, sleep=waits.append), tab)
         self.assertEqual((tab.url, tab.viewport_size, tab.waited_for), (js.url, js.hints.viewport, js.hints.wait_for))
         self.assertEqual(tab.extra_headers, {"Accept-Language": ", ".join(js.hints.locale)})
         self.assertEqual(len(waits), 1, "the second request to board.example waits its delay")
@@ -612,7 +612,8 @@ class DocsLinks(unittest.TestCase):
                 text = re.sub(r"```.*?```|`[^`\n]*`", "code", handle.read(), flags=re.S)
             links = re.findall(r"\]\(([^)\s]+)\)|^\[[^\]]+\]: (\S+)$", text, re.M)
             names = set(re.findall(r"^\[([^\]]+)\]: \S+$", text, re.M))
-            self.assertEqual(set(re.findall(r"\]\[([a-z]+)\]", text)), names, os.path.basename(path))
+            used = set(re.findall(r"\[([a-z]+)\](?![:(\[])", text))                  # [text][name] and [name]
+            self.assertEqual(used, names, os.path.basename(path))
             for link in ("".join(found) for found in links):
                 here = os.path.dirname(path)
                 if ours.match(link):

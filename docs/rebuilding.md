@@ -35,8 +35,9 @@ for page in olssigo.group("grp_...", rules=rules):
 A rebuild costs credits like a scan, so it is off until your rules turn it on, and runs only when you call it. The SDK
 never drives your browser: your code runs the capture script in it and hands over what came back.
 
-**When the rows come.** The first `rebuild()` of a page gives `pending`: the lists that still read give their rows in this
-run, the broken one in the next, which takes the finished rebuild up. To wait for it in this run, set `wait_seconds`.
+**When the rows come.** The first `rebuild()` of a page gives `pending`: the lists that still read give their rows in
+this run, the broken one in the next, which takes the finished rebuild up. To wait for it in this run, set
+`wait_seconds`: a rebuild takes half a minute or so, and a few minutes when the model has to start first.
 
 ## Turning rebuilding on
 
