@@ -10,29 +10,33 @@
         for p in reading.problems:
             print(page.name, p.kind, p.field or p.area)
 
-The SDK never fetches and never runs a loop: your code fetches, stores and schedules; the SDK reads the HTML and says
-whether the map still fits (`reading.verdict`).
+The SDK never fetches your pages and never runs a loop: your code fetches, stores and schedules; the SDK reads the HTML
+and says whether the map still fits (`reading.verdict`).
 """
 
-__version__ = "0.5.5"
+__version__ = "0.6.0"
 
 from olssigo import errors  # noqa: E402
 
 __all__ = ["Olssigo", "Rules", "FieldRules", "RebuildRules", "PageSet", "Page", "Reading", "UnitReading", "Problem",
-           "RebuildResult",
+           "RebuildResult", "BuildResult", "check_robots", "RobotsCheck",
            "RebuildSkip", "LastRebuild", "FetchHints", "ScanFacts", "ScanUnit", "UnitPlace", "Thresholds", "Event",
            "MemoryCache", "DiskCache", "errors",
            "Verdict", "ProblemKind", "Area", "SmallImages", "Adopt", "EventKind", "RebuildStatus", "RebuildReason",
-           "RebuildUnit", "LeftOutReason", "MapRole", "RobotsState", "PagerKind", "UnitKind"]
+           "BuildStatus", "BuildReason", "RebuildUnit", "LeftOutReason", "MapRole", "RobotsState", "PagerKind",
+           "UnitKind"]
 
 _CONSTANTS = ("Verdict", "ProblemKind", "Area", "SmallImages", "Adopt", "EventKind", "RebuildStatus", "RebuildReason",
-              "RebuildUnit", "LeftOutReason", "MapRole", "RobotsState", "PagerKind", "UnitKind")
+              "BuildStatus", "BuildReason", "RebuildUnit", "LeftOutReason", "MapRole", "RobotsState", "PagerKind",
+              "UnitKind")
 _LAZY = {"Olssigo": ("olssigo.client", "Olssigo"),
          "Rules": ("olssigo.rules", "Rules"), "FieldRules": ("olssigo.rules", "FieldRules"),
          "RebuildRules": ("olssigo.rules", "RebuildRules"),
          "PageSet": ("olssigo.pages", "PageSet"), "Page": ("olssigo.pages", "Page"),
          "Reading": ("olssigo.results", "Reading"), "UnitReading": ("olssigo.results", "UnitReading"),
          "RebuildResult": ("olssigo.results", "RebuildResult"), "RebuildSkip": ("olssigo.results", "RebuildSkip"),
+         "BuildResult": ("olssigo.results", "BuildResult"),
+         "check_robots": ("olssigo.robots", "check_robots"), "RobotsCheck": ("olssigo.robots", "RobotsCheck"),
          "LastRebuild": ("olssigo.results", "LastRebuild"), "Problem": ("olssigo.problems", "Problem"),
          "FetchHints": ("olssigo.plan", "FetchHints"), "ScanFacts": ("olssigo.plan", "ScanFacts"),
          "ScanUnit": ("olssigo.plan", "ScanUnit"), "UnitPlace": ("olssigo.place", "UnitPlace"),

@@ -556,6 +556,15 @@ class K19ServerSays(Case):
         self.assertEqual((result.status, result.reason), ("skipped", "server"))
         self.assertEqual(self.event("rebuild_skipped").data["reason"], "server")
 
+    def test_K19_no_place_in_the_line(self) -> None:
+        tries = settings.RATE_LIMIT_RETRIES + 1
+        for status, code, times in ((429, "too_many_open_jobs", tries), (503, "queue_full", 1)):
+            with self.subTest(code):
+                self.server.fail(status, path="/v1/sdk/rescans", times=times, code=code, headers={"Retry-After": "30"})
+                result = self.kit().rebuild(captured(html_v2()))
+                self.assertEqual((result.status, result.reason), ("skipped", "busy"))
+                self.assertEqual(self.event("rebuild_skipped").data["reason"], "busy")
+
     def test_K19_the_server_dedupes(self) -> None:
         first = self.kit(rebuild_every=None).rebuild(captured(html_v2()))
         second = self.kit(rebuild_every=None).rebuild(captured(html_v2()))
@@ -591,7 +600,8 @@ class K20Revert(Case):
 
 
 class K32SwitchOff(Case):
-    """With "Allow the SDK to rebuild maps" off, every write route answers 403 `rescans_off` and spends no credit."""
+    """With "Allow the SDK to make and rebuild maps" off, every write route answers 403 `rescans_off` and spends no
+    credit."""
 
     def test_K32_a_rebuild_is_refused_with_its_reason(self) -> None:
         self.server.rescans_on = False

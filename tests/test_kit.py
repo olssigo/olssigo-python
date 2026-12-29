@@ -721,7 +721,7 @@ class T23PageKey(Case):
 class T24PublicNames(unittest.TestCase):
     CONSTANTS = ["Verdict", "EventKind", "RebuildStatus", "RebuildReason", "RebuildUnit", "LeftOutReason",
                  "MapRole", "RobotsState", "PagerKind", "UnitKind", "ProblemKind", "Area", "SmallImages",
-                 "Adopt"]
+                 "Adopt", "BuildStatus", "BuildReason"]
 
     def test_T24_readme_and_examples_compare_with_constants(self) -> None:
         import ast

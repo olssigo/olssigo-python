@@ -8,6 +8,9 @@ from typing import Optional
 
 class OlssigoError(Exception):
     """Base of every SDK error."""
+    #: A request the server refused: its status and error code (internal — `result.code` of `pages.build()`).
+    _status: Optional[int] = None
+    _code: Optional[str] = None
 
 
 class UnknownMapVersion(OlssigoError):

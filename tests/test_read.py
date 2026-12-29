@@ -97,9 +97,9 @@ class Reading(unittest.TestCase):
 
     def test_needs_browser(self) -> None:
         m = board_map(in_raw_html=False)
-        self.assertTrue(read(board_html(), m, URL).page.needs_browser)
-        self.assertEqual(reading_of(read(board_html(), m, URL)).verdict, "needs_browser")
-        self.assertTrue(reading_of(read(board_html(), m, URL)).try_browser)
+        self.assertTrue(read(board_html(rows=0), m, URL).page.needs_browser)
+        self.assertEqual(reading_of(read(board_html(rows=0), m, URL)).verdict, "needs_browser")
+        self.assertTrue(reading_of(read(board_html(rows=0), m, URL)).try_browser)
         self.assertEqual(read(board_html(), m, URL, rendered=True).page.verdict, "ok")
         unknown = board_map(in_raw_html=None)
         self.assertTrue(read("<html><body></body></html>", unknown, URL).page.needs_browser)
@@ -113,6 +113,36 @@ class Reading(unittest.TestCase):
                          "a browser read that still finds nothing is stale")
         self.assertEqual(read(board_html(rows=0), was_html, URL).page.needs_browser, False,
                          "an empty box with no script is not a script page")
+
+    def test_a_list_the_scan_did_not_find_in_the_plain_html_and_this_html_holds(self) -> None:
+        """`in_raw_html` False: HTML with half of the scan's records or more gets the usual verdict, on any page number;
+        less is `needs_browser`, and the rows come all the same."""
+        m = board_map(in_raw_html=False)
+        m["meta"]["baseline"]["units"]["set_0"]["record_count"] = 20
+        for rows, page_no, verdict in ((20, 1, "ok"), (20, 2, "ok"), (10, 1, "ok"), (10, 2, "ok"),
+                                       (9, 1, "needs_browser"), (1, 1, "needs_browser"), (0, 1, "needs_browser"),
+                                       (3, 9, "needs_browser")):
+            with self.subTest(rows=rows, page_no=page_no):
+                reading = reading_of(read(board_html(rows=rows), m, URL, page_no=page_no))
+                self.assertEqual(reading.verdict, verdict, texts(reading.problems))
+                self.assertEqual(len(reading.rows()), rows)
+        whole = reading_of(read(board_html(rows=3), m, URL, page_no=9, rendered=True), rendered=True)
+        self.assertEqual((whole.verdict, len(whole.rows())), ("ok", 3), "you say that the HTML is the whole page")
+
+    def test_every_list_the_scan_did_not_find_has_to_be_there(self) -> None:
+        m = board_map(in_raw_html=False)
+        second = copy.deepcopy(m["extract"]["lists"][0])
+        second.update(list_id="list_1", key="job_7f3a.list_1", list_selector="article", paginations=[])
+        second["sets"][0].update(set_id="set_1", key="job_7f3a.set_1")
+        m["extract"]["lists"].append(second)
+        bases = m["meta"]["baseline"]["units"]
+        bases["set_1"] = {k: v for k, v in bases["set_0"].items() if k != "paginations"}
+        m["page"]["units"]["set_1"] = dict(m["page"]["units"]["set_0"])
+        other = board_html(pager=False).split("<section>")[1].split("</section>")[0]
+        both = board_html().replace("</section>", f"</section><article>{other}</article>")
+        self.assertEqual(reading_of(read(board_html(), m, URL)).verdict, "needs_browser", "only one of the two")
+        reading = reading_of(read(both, m, URL))
+        self.assertEqual((reading.verdict, len(reading.rows())), ("ok", 6), texts(reading.problems))
 
     def test_unknown_map_version(self) -> None:
         m = board_map()

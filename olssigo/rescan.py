@@ -117,7 +117,18 @@ def rescan_spec(the_map: Any, node_limit: Optional[int] = None) -> RescanSpec:
     page = raw.get("page") or {}
     identity = page.get("identity") or {}
     limit = int(node_limit or settings.CAPTURE_NODE_LIMIT)
-    options = {"max_nodes": limit, "max_hidden_nodes": settings.CAPTURE_HIDDEN_NODE_LIMIT,
+    ready = [{"unit": r["unit"], "selector": r["selector"], "expected_records": r["expected_records"]}
+             for r in (hints(raw).get("ready") or [])]
+    viewport = identity.get("viewport") if isinstance(identity.get("viewport"), Mapping) else None
+    locale = [x for x in identity.get("locale") or [] if isinstance(x, str)]
+    return RescanSpec(script=capture_script(limit), viewport=dict(viewport) if viewport else None, locale=locale,
+                      ready=ready, node_limit=limit, map_id=(raw.get("meta") or {}).get("id"), url=page.get("url"))
+
+
+def capture_script(node_limit: int, page: Optional[Mapping[str, Any]] = None) -> str:
+    """The capture script, with its options filled in. `page`: what a first map measures besides (`building`) —
+    without it the script collects for a rebuild, and neither asks for robots.txt nor moves the window."""
+    options = {"max_nodes": node_limit, "max_hidden_nodes": settings.CAPTURE_HIDDEN_NODE_LIMIT,
                "sensitive_query": list(settings.SENSITIVE_QUERY_NAMES),
                "wait_ms": int(settings.CAPTURE_WAIT_SECONDS * 1000),
                "poll_ms": int(settings.CAPTURE_POLL_SECONDS * 1000),
@@ -125,14 +136,10 @@ def rescan_spec(the_map: Any, node_limit: Optional[int] = None) -> RescanSpec:
                        "max_bytes": settings.CAPTURE_RAW_MAX_BYTES, "max_elements": settings.CAPTURE_RAW_MAX_ELEMENTS,
                        "shape": {"digits_most_min": DIGITS_MOST_MIN, "length_short_max": LENGTH_SHORT_MAX,
                                  "length_mid_max": LENGTH_MID_MAX}}}
+    if page is not None:
+        options["page"] = dict(page)
     with open(_SCRIPT, encoding="utf-8") as handle:
-        script = handle.read().replace(_OPTIONS, json.dumps(options))
-    ready = [{"unit": r["unit"], "selector": r["selector"], "expected_records": r["expected_records"]}
-             for r in (hints(raw).get("ready") or [])]
-    viewport = identity.get("viewport") if isinstance(identity.get("viewport"), Mapping) else None
-    locale = [x for x in identity.get("locale") or [] if isinstance(x, str)]
-    return RescanSpec(script=script, viewport=dict(viewport) if viewport else None, locale=locale, ready=ready,
-                      node_limit=limit, map_id=(raw.get("meta") or {}).get("id"), url=page.get("url"))
+        return handle.read().replace(_OPTIONS, json.dumps(options))
 
 
 def _units(raw: Mapping[str, Any]) -> Dict[str, Dict[str, List[str]]]:

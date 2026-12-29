@@ -9,7 +9,8 @@ from __future__ import annotations
 from enum import Enum
 
 __all__ = ["Verdict", "EventKind", "RebuildStatus", "RebuildReason", "RebuildUnit", "LeftOutReason", "Adopt",
-           "MapRole", "RobotsState", "PagerKind", "UnitKind", "ProblemKind", "Area", "SmallImages"]
+           "BuildStatus", "BuildReason", "MapRole", "RobotsState", "PagerKind", "UnitKind", "ProblemKind", "Area",
+           "SmallImages"]
 
 
 class _Text(str, Enum):
@@ -59,6 +60,7 @@ class EventKind(_Text):
     MAP_NOT_LOADED = "map_not_loaded"
     THROTTLED = "throttled"
     MAP_TOO_NEW = "map_too_new"
+    BUILD = "build"
 
 
 class RebuildStatus(_Text):
@@ -92,8 +94,9 @@ class RebuildReason(_Text):
     INTERVAL = "interval"                    # rebuilt within `RebuildRules.every` — see `retry_at`
     SAME_PAGE = "same_page"                  # the server rebuilt this same screen lately and it was not adopted
     TOO_MANY_NODES = "too_many_nodes"        # the captured page has more nodes than the model takes
-    SERVER_OFF = "server_off"                # "Allow the SDK to rebuild maps" is off for the account
+    SERVER_OFF = "server_off"                # "Allow the SDK to make and rebuild maps" is off for the account
     NO_CREDITS = "no_credits"                # not enough credits
+    BUSY = "busy"                            # no place came free in your account's line — a later run sends it
     SERVER = "server"                        # the server did not answer
     NOT_FOUND = "not_found"                  # the server has no such map
     NOT_SDK_MAP = "not_sdk_map"              # revert: the map was made in the extension, not rebuilt by the SDK
@@ -101,6 +104,30 @@ class RebuildReason(_Text):
     # failed: the server could not rebuild it
     FAILED = "failed"                        # the server's rebuild failed
     EXPIRED = "expired"                      # the server no longer has the rebuild (asked too late)
+
+
+class BuildStatus(_Text):
+    """`result.status` of `pages.build()`."""
+    CREATED = "created"                      # the map was made — `pages.refresh()` brings it in
+    NOTHING_FOUND = "nothing_found"          # no list and no record on the page: no map was made
+    PENDING = "pending"                      # taken, being made — `pages.build_status()` tells how far
+    FAILED = "failed"                        # the service could not make it — sent again, it runs again
+    SKIPPED = "skipped"                      # not sent, or not taken (`result.reason` says why)
+
+
+class BuildReason(_Text):
+    """`result.reason` of a `skipped` `pages.build()`."""
+    EXISTS = "exists"                        # the set has a page with this address
+    OTHER_PAGE = "other_page"                # the browser was on another page (`result.final_url`)
+    STATUS = "status"                        # the page did not answer 200 (`result.http_status`)
+    BLANK = "blank"                          # nothing is drawn on the page — it did not finish, or shows nothing
+    TOO_MANY_NODES = "too_many_nodes"        # the page has more nodes than the model takes
+    REFUSED = "refused"                      # the server did not take this page (`result.code`)
+    NO_CREDITS = "no_credits"                # not enough credits
+    SERVER_OFF = "server_off"                # "Allow the SDK to make and rebuild maps" is off for the account
+    BUSY = "busy"                            # no place came free in your account's line — a later run sends it
+    SERVER = "server"                        # the server did not answer
+    SDK_TOO_OLD = "sdk_too_old"              # the server takes it only from a newer SDK — upgrade
 
 
 class RebuildUnit(_Text):
@@ -132,7 +159,8 @@ class MapRole(_Text):
 
 
 class RobotsState(_Text):
-    """`page.hints.robots`: what robots.txt said when the page was scanned."""
+    """`page.hints.robots`: what robots.txt said when the page was scanned; `check_robots(url).state`: what it says
+    now."""
     ALLOWED = "allowed"
     DISALLOWED = "disallowed"
     UNKNOWN = "unknown"

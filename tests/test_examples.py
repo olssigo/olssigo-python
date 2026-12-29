@@ -7,11 +7,14 @@ import asyncio
 import concurrent.futures.process  # noqa: F401 — with_processes.py's pool; loaded before patch.dict(sys.modules) drops it
 import contextlib
 import importlib
+import inspect
 import io
+import json
 import logging
 import os
 import re
 import sys
+import tempfile
 import types
 import unittest
 from typing import Any, Dict, List
@@ -19,7 +22,8 @@ from unittest import mock
 
 from fake_server import FakeServer, handle_of, no_sleep
 from support import PROJECT
-from olssigo import MemoryCache, Olssigo, Verdict, settings
+from olssigo import (BuildReason, BuildStatus, MemoryCache, Olssigo, RebuildRules, RobotsCheck, RobotsState, Rules,
+                     Verdict, settings)
 from world import URL, captured, html_v1, html_v2, map_v1, map_v2
 
 SDK = PROJECT
@@ -28,6 +32,7 @@ README = os.path.join(SDK, "README.md")
 #: The key the README and the examples write — the fake server takes it.
 PLACEHOLDER_KEY = "olg_..."
 NOTICE = "https://board.example/notice"
+SIGN_IN = '<html><body><h1>Sign in</h1><form><input name="id"><input name="password"></form></body></html>'
 
 
 class Response:
@@ -62,12 +67,35 @@ class Tab:
     def wait_for_selector(self, selector: str, **kw: Any) -> None:
         self.waited_for = selector
 
-    def evaluate(self, script: str) -> Dict[str, Any]:
-        return captured(self.capture_html, url=self.url)
+    def wait_for_load_state(self, state: str, **kw: Any) -> None:
+        self.waited_for = state
+
+    def evaluate(self, script: str) -> Any:
+        shot = captured(self.capture_html, url=self.url)
+        if '"robots_chars"' in script:                       # `pages.capture_script()`: what the page is like, too
+            shot.update(charset="UTF-8", settled=True, truncated=False, node_count=len(shot["nodes"]), grown=[], page={
+                "checked_at": "2026-12-28T00:00:00.000Z", "title": "Sign in", "robots": {"status": 404, "text": ""},
+                "meta_robots": None, "scripts": [], "cookies": [], "raw": None})
+            return json.dumps(shot)
+        return shot
+
+    def close(self) -> None:
+        pass
+
+
+class Session:
+    """A `requests.Session` with a cookie jar: the site gives its list only to one with cookies."""
+
+    def __init__(self, pages: Dict[str, str]) -> None:
+        self.pages, self.cookies = pages, {}   # type: ignore[var-annotated]
+
+    def get(self, url: str, timeout=None) -> Response:
+        return Response(url, self.pages.get(url, "<html></html>") if self.cookies else SIGN_IN)
 
 
 def fake_modules(pages: Dict[str, str], tab: Tab) -> Dict[str, Any]:
     requests = types.ModuleType("requests")
+    requests.Session = lambda: Session(pages)  # type: ignore[attr-defined]
     requests.get = lambda url, timeout=None: Response(url, pages.get(url, "<html></html>"))  # type: ignore[attr-defined]
     scrapy = types.ModuleType("scrapy")
 
@@ -93,6 +121,31 @@ def fake_modules(pages: Dict[str, str], tab: Tab) -> Dict[str, Any]:
         def __exit__(self, *exc):
             return False
     sync_api.sync_playwright = Playwright  # type: ignore[attr-defined]
+    async_api = types.ModuleType("playwright.async_api")
+
+    class Awaited:
+        """The same page, browser or launcher, its calls awaited."""
+
+        def __init__(self, of: Any) -> None:
+            self._of = of
+
+        def __getattr__(self, name: str) -> Any:
+            async def call(*args: Any, **kw: Any) -> Any:
+                given = getattr(self._of, name)(*args, **kw)
+                if inspect.isawaitable(given):
+                    return await given
+                return Awaited(given) if isinstance(given, (Browser, Tab)) else given
+            return call
+
+    class AsyncPlaywright:
+        chromium = Awaited(Playwright.chromium)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+    async_api.async_playwright = AsyncPlaywright  # type: ignore[attr-defined]
     httpx = types.ModuleType("httpx")
 
     class AsyncClient:
@@ -109,7 +162,7 @@ def fake_modules(pages: Dict[str, str], tab: Tab) -> Dict[str, Any]:
             return Response(url, pages.get(url, "<html></html>"))
     httpx.AsyncClient = AsyncClient  # type: ignore[attr-defined]
     return {"requests": requests, "scrapy": scrapy, "playwright": types.ModuleType("playwright"),
-            "playwright.sync_api": sync_api, "httpx": httpx}
+            "playwright.sync_api": sync_api, "playwright.async_api": async_api, "httpx": httpx}
 
 
 class ScrapyResponse:
@@ -363,6 +416,100 @@ class Examples(WithServer):
                          [(URL, "ok", 3), (URL + "?p=2", "ok", 3)])
         self.assertEqual(self.server.seen(""), [], "the workers asked the server nothing")
 
+    def build_from(self, name: str, text: str, **constants: Any) -> List[str]:
+        """Run the example on a file of this text; the lines it printed."""
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            mod = self.example("build_from_list")
+            out = io.StringIO()
+            constants.setdefault("check_robots", lambda url: RobotsCheck(RobotsState.ALLOWED))
+            self.slept = mock.MagicMock()
+            with mock.patch.multiple(mod, FILE=path, **constants), contextlib.redirect_stdout(out), \
+                    mock.patch.object(mod.time, "sleep", self.slept):
+                mod.main()
+        return out.getvalue().splitlines()
+
+    def test_build_from_list_run_again(self) -> None:
+        self.server.build_maker = lambda body: map_v1()
+        text = f"{URL}\n\nhttps://a.example/1\nhttps://a.example/2?b=1\nhttps://a.example/1\n"
+        reads = Rules(core=("text",))                                      # a field the sample map has
+        self.assertEqual(self.build_from("urls.txt", text, RULES=reads), ["sent within a day: pending 2 · credits 0"])
+        self.assertEqual([b["url"] for b in self.server.build_bodies], ["https://a.example/1", "https://a.example/2?b=1"])
+        self.assertEqual(self.tab.waited_for, "networkidle", "a list the page fetches later is there too")
+        with mock.patch.object(sys.modules["playwright.async_api"], "async_playwright", None):   # no browser either
+            self.assertEqual(self.build_from("urls.txt", text), ["sent within a day: pending 2 · credits 0"])
+            self.server.make_builds()
+            self.assertEqual(self.build_from("urls.txt", text, RULES=reads),
+                             ["sent within a day: created 2 · credits 20"])
+            self.assertEqual(self.build_from("urls.txt", text, RULES=Rules(core=("text", "price_9")))[1:],
+                             ["  look at the map: https://a.example/1 has no price_9",
+                              "  look at the map: https://a.example/2?b=1 has no price_9"])
+        self.assertEqual(len(self.server.build_bodies), 2, "sent once")
+
+    def test_build_from_list_csv(self) -> None:
+        self.server.build_maker = lambda body: None
+        text = "\ufeffname,URL\nA,https://a.example/1\nB\nC, https://c.example/x \n"
+        self.build_from("sites.CSV", text)
+        self.assertEqual([b["url"] for b in self.server.build_bodies], ["https://a.example/1", "https://c.example/x"])
+        self.server.make_builds()
+        self.assertEqual(self.build_from("sites.CSV", text), [
+            "sent within a day: nothing_found 2 · credits 4", "  nothing_found: https://a.example/1",
+            "  nothing_found: https://c.example/x"])
+        self.build_from("plain.csv", "https://d.example/1,D\nhttps://d.example/2,E\n")
+        self.assertEqual([b["url"] for b in self.server.build_bodies[2:]], ["https://d.example/1", "https://d.example/2"])
+
+    def test_build_from_list_stops_and_goes_on(self) -> None:
+        self.server.build_maker = lambda body: map_v1()
+        text = "".join(f"https://a.example/{n}\n" for n in range(6))
+        lines = self.build_from("urls.txt", text, MAX_NEW=2)
+        self.assertEqual(lines, ["stopped: 2 new addresses in one run (MAX_NEW)",
+                                 "sent within a day: pending 2 · credits 0"])
+        self.assertEqual(len(self.server.build_bodies), 2)
+        for status, code, said in ((402, "insufficient_credits", "no_credits"), (503, "queue_full", "busy")):
+            self.server.fail(status, path="/v1/sdk/builds", code=code, method="POST")
+            lines = self.build_from("urls.txt", text)
+            self.assertEqual((len(self.server.build_bodies), lines[0]), (2, f"stopped: {said}"))
+        for delay, waits, left in ((None, [0, 0, 0], []), (10.0, [0, 10, 0], []),
+                                   (3600.0, [0, 0], ["left for a later run: https://a3600.example/2 "
+                                                     "(robots.txt: 3600s between two pages)"])):
+            with self.subTest("the pause a site asks for between two of its pages", delay=delay):
+                site, asks = f"https://a{delay or 0:.0f}.example", RobotsCheck(RobotsState.ALLOWED, None, delay)
+                lines = self.build_from("urls.txt", f"{site}/1\n{site}/2\n{site.replace('//a', '//b')}/1\n",
+                                        check_robots=lambda url, asks=asks: asks)
+                self.assertEqual([round(call.args[0]) for call in self.slept.call_args_list], waits)
+                self.assertEqual(lines[:-1], left)
+        del self.server.build_bodies[2:]
+        closed = RobotsCheck(RobotsState.DISALLOWED, "Disallow: /")
+        lines = self.build_from("urls.txt", text, check_robots=lambda url: closed)
+        self.assertEqual((len(self.server.build_bodies), len(lines)), (2, 5))
+        self.assertEqual(lines[0], "left out by robots.txt: https://a.example/2 Disallow: /")
+
+        def goto(url: str, **kw: Any) -> None:
+            self.tab.url = url
+            if url.endswith("/2"):
+                raise RuntimeError("net::ERR_NAME_NOT_RESOLVED\nmore")
+        with mock.patch.object(self.tab, "goto", goto):
+            lines = self.build_from("urls.txt", text)
+        self.assertEqual(lines, ["not opened: https://a.example/2 net::ERR_NAME_NOT_RESOLVED",
+                                 "sent within a day: pending 5 · credits 0"])
+
+    def test_build_from_list_leaves_a_page_that_never_answers(self) -> None:
+        """A page whose own script never ends: the browser's `evaluate` has no time limit, and the list would stop at
+        that address on every run."""
+        self.server.build_maker = lambda body: map_v1()
+        real = self.tab.evaluate
+        with mock.patch.object(self.tab, "evaluate", lambda script: (
+                asyncio.sleep(3600) if self.tab.url.endswith("/2") else real(script))):
+            lines = self.build_from("urls.txt", "".join(f"https://a.example/{n}\n" for n in (1, 2, 3)),
+                                    MAX_CAPTURE=0.05)
+        self.assertEqual(lines, ["not opened: https://a.example/2 TimeoutError",
+                                 "sent within a day: pending 2 · credits 0"])
+        self.assertEqual([b["url"] for b in self.server.build_bodies], ["https://a.example/1", "https://a.example/3"])
+        with mock.patch.dict(sys.modules, {"playwright.async_api": None}), self.assertRaises(ImportError):
+            self.build_from("urls.txt", "https://a.example/4\n")          # no Playwright: said once, not of each page
+
     def test_events(self) -> None:
         mod = self.example("events")
         alerts: List[str] = []
@@ -412,6 +559,46 @@ class GuidePaging(WithServer):
         self.assertEqual(asked[:2], [URL, "https://board.example/list?p=2"], "next_page followed")
         self.assertEqual(ns["addresses"], [f"https://board.example/list?p={n}" for n in (1, 2, 3)])
         self.assertEqual(asked[-2:], [URL + "?page=2", URL + "?page=3"])
+
+
+class GuideCookies(WithServer):
+    """The guide's "Pages that need your cookies": a page whose list the scan did not find in the plain HTML."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        signed_in = map_v1()
+        signed_in["page"]["units"]["set_0"]["in_raw_html"] = False
+        self.server.put(URL, body=signed_in, extracted_at="2026-11-02T00:00:00Z", group="grp_...")
+        (self.page,) = self.olssigo().group("grp_...", rules=Rules(rebuild=RebuildRules()))
+
+    def test_the_cookies_block_runs(self) -> None:
+        (block,) = guide_blocks("Pages that need your cookies")
+        ns: Dict[str, Any] = {"page": self.page, "requests": sys.modules["requests"], "cookies": {"session": "1"}}
+        exec(compile(block, "guide.md cookies block", "exec"), ns)   # noqa: S102 — our own guide
+        self.assertEqual((ns["reading"].verdict, len(ns["reading"].rows())), (Verdict.OK, 3))
+
+    def test_a_sign_in_form_at_the_same_address(self) -> None:
+        reading = self.page.read(Response(URL, SIGN_IN))
+        self.assertEqual((reading.verdict, reading.should_rebuild), (Verdict.NEEDS_BROWSER, False))
+        self.assertIn("cookies", reading.problems[0].text)
+        self.tab.html, self.tab.url = SIGN_IN, URL
+        drawn = self.page.read(self.tab)
+        self.assertEqual((drawn.verdict, drawn.should_rebuild), (Verdict.STALE, True))
+
+    def test_sent_to_the_sign_in_page(self) -> None:
+        self.assertEqual(self.page.read(Response("https://board.example/login", SIGN_IN)).verdict, Verdict.MOVED)
+
+
+class GuideNames(unittest.TestCase):
+    """The guide's table of names has every status and reason a build can give."""
+
+    def test_build_status_and_reason(self) -> None:
+        with open(GUIDE, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        for names in (BuildStatus, BuildReason):
+            with self.subTest(names.__name__):
+                (line,) = [row for row in lines if row.startswith(f"| `{names.__name__}` | ")]
+                self.assertEqual(set(re.findall(r"`([A-Z_]+)`", line)), {name.name for name in names})
 
 
 def readme_blocks() -> List[str]:

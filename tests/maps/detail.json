@@ -12,15 +12,7 @@
     "issued_at": "2026-09-30T00:00:00Z",
     "made_by": {
       "model": "hana",
-      "version": "1",
-      "build": "dev-w0123456789ab"
-    },
-    "sampling": {
-      "total": 3,
-      "inferred": 3,
-      "transferred": 0,
-      "skipped": 0,
-      "truncated": false
+      "version": "1"
     },
     "options": {
       "page_checks": true,
@@ -34,7 +26,6 @@
       "hidden_fields": false
     },
     "measured": "full",
-    "made": null,
     "baseline": {
       "units": {
         "set_0": {
@@ -106,7 +97,6 @@
           {
             "selector": "h2",
             "relative": true,
-            "soft": false,
             "hidden_parts": [
               "span.blind"
             ]
@@ -116,7 +106,6 @@
           {
             "selector": "div.pager",
             "relative": true,
-            "soft": false,
             "kind": "numbered",
             "links_selector": "div.pager a[href]",
             "url_pattern": {
@@ -143,12 +132,7 @@
                 "is_hidden": false,
                 "subtype": "text",
                 "role": "value",
-                "votes": {
-                  "for": 3,
-                  "n": 3
-                },
                 "margin": 0.96,
-                "inferred": true,
                 "order": 0
               },
               {
@@ -163,12 +147,7 @@
                 ],
                 "subtype": "text",
                 "role": "value",
-                "votes": {
-                  "for": 3,
-                  "n": 3
-                },
                 "margin": 0.97,
-                "inferred": true,
                 "order": 1
               }
             ],
@@ -195,9 +174,7 @@
             "is_hidden": false,
             "subtype": null,
             "role": null,
-            "votes": null,
-            "margin": null,
-            "inferred": true
+            "margin": null
           }
         ],
         "headings": [],

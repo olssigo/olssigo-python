@@ -11,7 +11,7 @@ try {
   function ownText(el) {
     let text = '';
     for (const child of el.childNodes) {
-      if (child.nodeType === Node.TEXT_NODE) text += child.textContent + ' ';
+      if (child.nodeType === 3) text += child.textContent + ' ';
     }
     return clipOwnText(text.replace(/\s+/g, ' ').trim());
   }
@@ -230,8 +230,7 @@ const __collect = () => (() => {
   const MAX_HIDDEN_NODES = __g.MAX_HIDDEN_NODES || 10000;
   const SENSITIVE_QUERY = Array.isArray(__g.SENSITIVE_QUERY) ? __g.SENSITIVE_QUERY : [];
   const MAX_TEXT = 300;
-  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META',
-                             'LINK', 'HEAD', 'IFRAME']);
+  const SKIP_TAGS = ['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK', 'HEAD', 'IFRAME'];
   const DATA_URI = /^data:([^,;]*)/i;
 
   const IMPLICIT_ROLE = {
@@ -262,24 +261,23 @@ const __collect = () => (() => {
   const scrollX = window.scrollX || 0;
   const scrollY = window.scrollY || 0;
 
-  const BOXLESS_OK = new Set(['IMG', 'PICTURE', 'SVG', 'VIDEO', 'IFRAME',
-                              'INPUT', 'BUTTON', 'SELECT', 'TEXTAREA', 'CANVAS']);
+  const BOXLESS_OK = ['IMG', 'PICTURE', 'SVG', 'VIDEO', 'IFRAME', 'INPUT', 'BUTTON', 'SELECT', 'TEXTAREA', 'CANVAS'];
 
   function isVisible(rect, cs, el) {
     if (cs.display === 'none' || cs.visibility === 'hidden') return false;
     if (parseFloat(cs.opacity) === 0) return false;
     if (rect.width > 1 && rect.height > 1) return true;
-    if (BOXLESS_OK.has(el.tagName)) return true;
+    if (BOXLESS_OK.includes(el.tagName)) return true;
     const bg = cs.backgroundImage;
     if (bg && bg !== 'none' && bg.indexOf('url(') !== -1) return true;
     return (el.textContent || '').trim().length > 0
-        || Array.prototype.some.call(el.children, (c) => !SKIP_TAGS.has(c.tagName));
+        || Array.from(el.children).some((c) => !SKIP_TAGS.includes(c.tagName));
   }
 
   function ownText(el) {
     let text = '';
     for (const child of el.childNodes) {
-      if (child.nodeType === Node.TEXT_NODE) text += child.textContent + ' ';
+      if (child.nodeType === 3) text += child.textContent + ' ';
     }
     return clipOwnText(text.replace(/\s+/g, ' ').trim());
   }
@@ -376,7 +374,7 @@ const __collect = () => (() => {
 
   function collect(el, parentId, childIndex, siblingCount) {
     if (nodes.length >= MAX_NODES) { truncated = true; return; }
-    if (SKIP_TAGS.has(el.tagName)) return;
+    if (SKIP_TAGS.includes(el.tagName)) return;
 
     const rect = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
@@ -449,7 +447,7 @@ const __collect = () => (() => {
   }
 
   function stub(el, parent, childIndex, siblingCount) {
-    if (hidden.length >= MAX_HIDDEN_NODES || SKIP_TAGS.has(el.tagName)) return;
+    if (hidden.length >= MAX_HIDDEN_NODES || SKIP_TAGS.includes(el.tagName)) return;
     const tmp = hidden.length;
     if (isRelNext(el)) relNextHidden.push(tmp);
     hiddenEls.push(el);
@@ -508,7 +506,142 @@ const __collect = () => (() => {
     rel_next: [...relNextShown, ...relNextHidden.map((tmp) => nextId + tmp)],
   };
 })();
+const __scroll = () => (async () => {
+  'use strict';
+  const o = __g.SCROLL_PROBE || {};
+  const ids = __g.NODE_IDS;
+  const skeletonOf = __g.RAW_SKELETON;
+  if (!ids || !skeletonOf) return null;
+  const t0 = performance.now();
+  const doc = document.scrollingElement || document.documentElement;
+  const start = { x: window.scrollX, y: window.scrollY, href: location.href };
+  const done = (grown, scrolled, hrefAfter = location.href, back = { movedPx: 0, anchored: false, retries: 0, backMs: 0 }) => ({
+    grown, scrolled, hrefBefore: start.href, hrefAfter, ...back, ms: Math.round(performance.now() - t0),
+  });
+  if (doc.scrollHeight - window.innerHeight <= (o.minScrollPx || 0)) return done([], false);
+  const jump = (y) => window.scrollTo({ left: start.x, top: y, behavior: 'instant' });
+
+  const pinned = (el) => {
+    for (let cur = el; cur && cur !== doc; cur = cur.parentElement) {
+      const where = getComputedStyle(cur).position;
+      if (where === 'fixed' || where === 'sticky') return true;
+    }
+    return false;
+  };
+  const anchorOf = () => {
+    if (typeof document.elementsFromPoint !== 'function') return null;
+    let best = null;
+    for (const el of document.elementsFromPoint(window.innerWidth / 2, 0)) {
+      if (!ids.has(el)) continue;
+      const box = el.getBoundingClientRect();
+      if (!(box.height > 0) || box.top > 0 || box.bottom <= 0 || (best && box.height >= best.height)) continue;
+      if (!pinned(el)) best = { el, top: box.top, height: box.height };
+    }
+    return best;
+  };
+  const anchor = anchorOf();
+  const goal = () => {
+    const box = anchor && anchor.el.isConnected ? anchor.el.getBoundingClientRect() : null;
+    const y = box && box.height > 0 ? window.scrollY + box.top - anchor.top : start.y;
+    return Math.min(Math.max(y, 0), Math.max(doc.scrollHeight - window.innerHeight, 0));
+  };
+  const frame = () => new Promise((r) => {
+    requestAnimationFrame(() => r());
+    setTimeout(r, o.frameMs || 0);
+  });
+  const restore = async () => {
+    const began = performance.now();
+    const until = began + (o.restoreMs || 0);
+    let retries = 0;
+    let steady = 0;
+    let off = 0;
+    jump(goal());
+    for (;;) {
+      await frame();
+      const want = goal();
+      off = Math.abs(window.scrollY - want);
+      const late = performance.now() >= until;
+      if (off <= (o.restoreSlackPx || 0)) {
+        steady += 1;
+        if (steady >= (o.steadyFrames || 1)) break;
+      } else {
+        steady = 0;
+        if (!late && retries < (o.restoreTries || 0)) {
+          retries += 1;
+          jump(want);
+        }
+      }
+      if (late) break;
+    }
+    return { movedPx: Math.round(off), anchored: Boolean(anchor && anchor.el.isConnected), retries,
+             backMs: Math.round(performance.now() - began) };
+  };
+
+  const skip = o.skipTags || [];
+  const added = [];
+  const watch = new MutationObserver((changes) => {
+    for (const change of changes) {
+      for (const n of change.addedNodes) if (n.nodeType === 1 && !skip.includes(n.localName)) added.push(n);
+    }
+  });
+  watch.observe(document.documentElement, { childList: true, subtree: true });
+  jump(doc.scrollHeight);
+  await new Promise((r) => setTimeout(r, o.ms || 0));
+  watch.disconnect();
+  const hrefAfter = location.href;
+
+  const live = new WeakSet();
+  const still = added.filter((n) => n.isConnected && !live.has(n) && live.add(n));
+  const roots = still.filter((n) => {
+    for (let up = n.parentElement; up; up = up.parentElement) if (live.has(up)) return false;
+    return true;
+  });
+  const nodeOf = (el) => {
+    for (let cur = el; cur; cur = cur.parentElement) if (ids.has(cur)) return ids.get(cur);
+    return null;
+  };
+  let grown = [];
+  let left = Number.isFinite(o.maxElements) ? o.maxElements : Infinity;
+  for (const root of roots) {
+    const under = nodeOf(root.parentElement);
+    if (under == null) continue;
+    const rows = skeletonOf.walkRoot(root, { maxElements: left, shape: o.shape });
+    if (rows === null) { grown = null; break; }
+    left -= rows.length;
+    grown.push({ under, skeleton: rows });
+  }
+  return done(grown, true, hrefAfter, await restore());
+})();
+const __quote = (s) => '"' + s.replace(/[\\"\u0000-\u001f\u2028\u2029\ud800-\udfff]/g,
+  (c) => '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4)) + '"';
+const __text = (v) => {
+  if (v === null || v === undefined) return 'null';
+  if (typeof v === 'string') return __quote(v);
+  if (typeof v !== 'object') return typeof v === 'boolean' || isFinite(v) ? String(v) : 'null';
+  const parts = [];
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i += 1) parts.push(__text(v[i]));
+    return '[' + parts.join(',') + ']';
+  }
+  for (const k in v) if (Object.prototype.hasOwnProperty.call(v, k) && v[k] !== undefined) parts.push(__quote(k) + ':' + __text(v[k]));
+  return '{' + parts.join(',') + '}';
+};
 const __c = __collect();
+const __p = __o.page || null;
+const __at = __p ? new Date().toISOString() : null;
+const __robots = __p ? (async () => {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), __o.raw.timeout_ms);
+  try {
+    const res = await fetch(new URL('/robots.txt', location.href).href, { credentials: 'omit', cache: 'force-cache', signal: ctl.signal });
+    return { status: res.status, text: res.ok ? (await res.text()).slice(0, __p.robots_chars) : '' };
+  } catch (e) {
+    return { status: null, text: '' };
+  } finally {
+    clearTimeout(timer);
+  }
+})() : null;
+let __answer = null;
 let __raw = null;
 if (__o.raw) {
   const __ctl = new AbortController();
@@ -518,13 +651,18 @@ if (__o.raw) {
     const __read = __g.RAW_SKELETON.readRaw(new Uint8Array(await __res.arrayBuffer()), __res.headers.get('content-type'),
       { maxBytes: __o.raw.max_bytes, maxElements: __o.raw.max_elements, shape: __o.raw.shape });
     __raw = { status: __res.status, skeleton: __read.skeleton, oversize: __read.oversize === true };
+    if (__p) {
+      __answer = { url: __res.url || null, redirected: __res.redirected === true, headers: {},
+        markers: __p.markers.filter((mark) => (__read.text || '').includes(mark)) };
+      for (const name of __p.headers) if (__res.headers.get(name) != null) __answer.headers[name] = __res.headers.get(name);
+    }
   } catch (e) {
     __raw = { status: null, skeleton: null, oversize: false };
   } finally {
     clearTimeout(__timer);
   }
 }
-return {
+const __out = {
   version: 2,
   url: location.href,
   status: __c.status === undefined ? null : __c.status,
@@ -542,6 +680,28 @@ return {
   html: '<!doctype html>\n' + document.documentElement.outerHTML,
   raw: __raw,
 };
+if (__p) {
+  const meta = document.querySelector('meta[name="robots" i]');
+  let cookie = '';
+  try { cookie = String(document.cookie || ''); } catch (e) {}
+  __out.page = {
+    checked_at: __at,
+    title: String(document.title || ''),
+    robots: await __robots,
+    meta_robots: meta ? String(meta.getAttribute('content') || '') : null,
+    scripts: Array.from(document.scripts || []).map((s) => s.src).filter(Boolean).slice(0, __p.max_scripts),
+    cookies: cookie.split(';').map((c) => c.split('=')[0].trim()).filter(Boolean),
+    raw: __answer,
+  };
+  let moved = false;
+  __on('scroll', () => { moved = true; });
+  __g.SCROLL_PROBE = __p.scroll;
+  try {
+    const seen = await __scroll();
+    if (seen && seen.grown && (moved || !seen.scrolled)) __out.grown = seen.grown;
+  } catch (e) {}
+}
+return __p ? __text(__out) : __out;
 } finally {
   if (__g.SETTLE) __g.SETTLE.stop();
   for (const [type, listener] of __off) window.removeEventListener(type, listener);

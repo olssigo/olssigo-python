@@ -11,11 +11,12 @@ Olssigo(api_key, …)                      the connection: the key, the cache
       for page in pages: Page            one page: url · hints · scan — before you fetch
           page.read(…) → Reading         the verdict, the rows, the problems, what to try next
               reading.rebuild(…) → RebuildResult    only when your rules turn rebuilding on
+      pages.missing(…) · pages.build(…) · pages.build_status(…) → BuildResult     first maps from code
 ```
 
-Your script fetches, stores and schedules; the SDK never fetches and never runs a loop. Each part asks the server
-only for its own job: loading asks for the page list and the map files; reading asks nothing; a rebuild asks for the
-rebuild.
+Your script fetches, stores and schedules; the SDK never fetches your pages and never runs a loop. Each part asks the server
+only for its own job: loading asks for the page list and the map files; reading asks nothing; a rebuild or a first map
+asks for itself.
 
 ## The connection: `Olssigo`
 
@@ -53,7 +54,7 @@ by going through your whole account, so its first load takes long when you have 
 
 Both give a `PageSet`: iterate it for its `Page`s (newest extraction first), `len()` it, index it. `pages.rules` is
 the rules every page is read by; `pages.events` what loading did (`cached_maps` · `map_not_loaded` · `throttled` ·
-`map_refreshed` · `page_removed` · `map_too_new`). For other rules, load again with them — a process may load as many sets as it likes,
+`map_refreshed` · `page_removed` · `map_too_new`), what a `missing()` learned included. For other rules, load again with them — a process may load as many sets as it likes,
 and they share the cache.
 
 `pages.refresh()` is how what changed in the extension reaches your script — once the interval has passed, with one
@@ -90,6 +91,11 @@ yet come 100 a request: each page's current map **and its spare maps**, so a rea
 | `pages([…])`, the first time | one request per 100 Page IDs, then their files |
 | a load again, or `refresh()` | within the interval: none, or only missing files. After it: one request — what changed in everything loaded — and the new files |
 | `page.read()` · `hints` · `scan` · `map` · `capture_script()` · `pages.find()` | none |
+| `pages.missing([…])` | none when every address has a page. Else one for what was sent to the group within a day, one for what changed in everything loaded, and the new files — even within the interval |
+| `pages.capture_script()` | none |
+| `pages.build()` | the submit — again about every 30 seconds while your line is full |
+| `pages.build_status([…])` | one. The first `refresh()` after it told of a map the set does not have asks at once |
+| `check_robots(url)` | none to Olssigo — one to the site's `robots.txt`, once a day for each site |
 | `reading.rebuild()` · `result.adopt()` · `page.revert()` | their own. After an adopt or a revert the next read uses the new map without loading again |
 
 The interval is the server's (`sync_after_seconds` in its answer; `settings.SYNC_INTERVAL_SECONDS` when it says
@@ -97,7 +103,7 @@ nothing). It is kept in the cache folder, so every process sharing the folder wa
 it asks nothing.
 
 A request with no answer or a 5xx is tried again (`SERVER_RETRIES`, waiting `SERVER_RETRY_SECONDS`, doubled each time,
-spread at random) when it only reads — the map download too; a rebuild, an adopt or a revert is sent once. A map file
+spread at random) when it only reads — the map download too; a build, a rebuild, an adopt or a revert is sent once. A map file
 still not downloaded in the end makes its page `no_map` with `map_not_loaded` (`data.cause: "download_failed"`) until
 the next load, which asks for the missing files again even within the interval. A 429 when a load starts, with maps
 already loaded, is not waited for: the loaded maps are used, with a `throttled` event (`data.retry_after`). A 429 in the
@@ -138,7 +144,7 @@ written is replaced by memory for the run, with one warning line. What you read 
 
 The map remembers how its page was fetched when it was scanned. It was measured once, in the map maker's browser: from
 your address or region it may differ (a plain request that worked then may be blocked now). The SDK never fetches
-with it — your code picks.
+your pages with it — your code picks.
 
 | `FetchHints.` | |
 |---|---|
@@ -154,6 +160,13 @@ with it — your code picks.
 `grew_on_scroll` is an observation from the scan: the window was scrolled to the bottom once and more of that list's
 records appeared. The HTML you fetch may hold only the first batch; whether to scroll is up to your code. A list not
 named either grew no records then or was not measured.
+
+`build()` measures what a scan in the extension measures by default. Two things differ:
+
+- `sign_in` is never `True`. The extension can load the page once more with your cookies when you turn that on; the
+  script does not.
+- When a page's security policy blocks requests from scripts, `robots` is `RobotsState.UNKNOWN`, and `delay` and what
+  the plain HTML shows are unknown (`None`). In Playwright, `new_context(bypass_csp=True)` avoids this.
 
 ### `page.scan`
 
@@ -183,6 +196,163 @@ pixels (`x` · `y` · `width` · `height`), the document's and the window's size
 them (`width_share`, `area_share`, `left_share`, `top_share`, `in_first_screen`). A responsive page lays out
 differently in another window, so look at `window_width` with it.
 
+## First maps from code
+
+Pages usually get their first map from a scan in the extension — for a few sites that is easier, and you see what the map
+holds as you scan. For a long list of addresses, your code can make them. Turn on **Allow the SDK to make and rebuild
+maps** on the console's API key page first (off by default; each map spends credits like a scan).
+
+```python
+from olssigo import BuildReason
+
+pages = olssigo.group("grp_...", rules=rules)
+
+for url in pages.missing(urls):                         # urls: your list — a file, a database
+    tab.goto(url)                                       # your code opens it, in your browser
+    result = pages.build(tab.evaluate(pages.capture_script()), url=url)     # back once the server has taken it
+    if result.reason == BuildReason.NO_CREDITS:
+        break
+for sent in pages.build_status(urls):                   # what became of the ones sent within a day
+    print(sent.url, sent.status, sent.credits)
+```
+
+Nothing here waits for a map. The server makes it after `build()` is back — in half a minute or so, in a few minutes when the
+model has to start first — whether your script still runs or not. Run the script again, by hand or every hour: an address
+whose map is being made is neither opened nor sent, `build_status()` says how far it is, and a new map is among the pages
+loaded. Adding a site is adding a line to the list.
+
+Opening a page is your browser's, and an address that does not open is its exception: catch it, or the loop stops at that
+address on every run. Open each one in a tab of its own — in Playwright, a tab whose address did not open fails on the next
+one too. And give the capture script a limit: Playwright's `evaluate()` has none, so a page whose own script never ends
+holds the loop. With its asyncio API, `asyncio.wait_for(tab.evaluate(script), 60)` ends the wait.
+[`build_from_list.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/build_from_list.py) does all three: it
+is the whole script, for a txt or csv file.
+
+### `pages.missing(urls)`
+
+The addresses to open: the set has no page for them, and no map is being made. As you gave them, in your order. An address
+given twice comes once, an empty line not at all, and a line that is no address comes back as it is.
+
+- The same address is the same host, path and query pairs. `www.`, `http` or `https`, the pairs' order, empty values and
+  the part after `#` make no difference; nor does a page number the page's map knows (`page=2`). Any other pair does
+  (`code=notice` and `code=free` are two boards).
+- It looks in the group you loaded and its subgroups. A page in another group is missing here.
+- An address sent within a day, from any machine, is left out while its map is being made, and when nothing was found on it.
+  A line in the log says how many; `build_status()` says which. One that `failed` comes at once again.
+- When one has no page, it asks the server before it answers: what was sent to this group within a day, and what changed —
+  another machine or the extension may have made it. The set has the new pages then, and `pages.events` gains what it
+  learned. With no answer it goes by the pages already loaded.
+- Your list is not sent. The server names an address it was given by a fingerprint (SHA-256), and the SDK looks for yours
+  among them.
+
+### `pages.capture_script()`
+
+Run it in your browser on the page, as `page.capture_script()` ([Turning rebuilding on](#turning-rebuilding-on)), in a
+window of 1440×900 or the like, and give the text (JSON) it returns to `build()`. It collects what a rebuild's script
+collects, and what the page is like, for `page.hints`: it asks the site for `robots.txt` once (without cookies), and scrolls
+the window to the bottom once and back, to see which lists grow. It leaves nothing behind in the page.
+
+Run it once the list is on the screen. The script waits for the page to stop changing, not for a list the page is still
+fetching — a map made before it came does not have it. With Playwright, `tab.wait_for_load_state("networkidle")` before it
+is usually enough.
+
+### `pages.build(captured, *, url, force=False)`
+
+It is back once the server has taken the page. `url` is the address you gave your browser — the map is saved with it,
+whatever the browser's address became. The map goes into the group you loaded. What is sent is what a scan sends: the page's
+elements, a skeleton of its plain HTML (no text) and what the script measured — not the HTML, cookies or their names, or the
+text of robots.txt. What happens to one page is never an exception, so the loop goes on; only a wrong key, group or argument
+is.
+
+The server keeps a few of an account's pages in line, and leaves one place for a scan in the extension. With the line full,
+`build()` waits for a place — half a minute or so, ten minutes at most — and says so in the log once.
+
+| `BuildResult.` | |
+|---|---|
+| `status` · `reason` | `BuildStatus` · `BuildReason` (when `skipped`) — below |
+| `url` | the address you gave |
+| `final_url` · `http_status` · `title` | the screen that was open: its address, status and title. Whether it is a sign-in page the SDK does not know — the title tells you |
+| `credits` | spent, as the server counts them. 0 when `build()` gave you an earlier one's result. None when not known: still being made, or `skipped` · `server` |
+| `code` | with `refused`, the server's error code |
+| `events` | the `build` event — not in `to_dict()`, whose values it carries |
+| `to_dict()` · `to_json()` | JSON |
+
+| `status` · `reason` | What happened | Credits |
+|---|---|---|
+| `pending` | taken: the map is being made — by this call, or by an earlier one of any machine. It is made to the end | held, spent when it is done |
+| `created` · `nothing_found` | what became of one sent before: its map is there, the set does not know it yet (`pages.refresh()`) · nothing was found on it within a day | 0 |
+| `skipped` · `exists` | the set has a page with this address. Nothing sent | none |
+| `skipped` · `other_page` · `status` | the browser was on another page (`final_url`) · the page did not answer 200 (`http_status`). Nothing sent | none |
+| `skipped` · `blank` | nothing is drawn on the page: it did not finish, or the site shows your browser nothing. Nothing sent | none |
+| `skipped` · `too_many_nodes` | the page has more nodes than the model takes | none |
+| `skipped` · `refused` | the server did not take this page (`code`: `query_not_saved` — **Save full page addresses** is off in the extension and the address has a query) | none |
+| `skipped` · `no_credits` · `server_off` | not enough credits · the console's switch is off | none |
+| `skipped` · `busy` | no place came free in your line. Not sent; a later run sends it | none |
+| `skipped` · `server` | the server did not answer. It may have taken the page: if it did, the next run's `missing()` leaves the address out, and `build_status()` has it | not known |
+| `skipped` · `sdk_too_old` | the server takes this only from a newer SDK | none |
+
+The same address in the same group is made once, however many machines send it: the others are given the same one, for 0
+credits. A subgroup is a group of its own: an address sent to a group and to its subgroup at the same time gets two maps.
+For a day after it was sent, an address with nothing found gives that answer. `force=True` sends it again within
+that day and spends the credits again — for the same page the model gives the same answer, so it helps only when the page
+has changed.
+
+### `pages.build_status(urls)`
+
+What became of the addresses of `urls` sent within a day, from any machine: a `BuildResult` for each, in your order, with
+`url`, `status` and `credits`. An address not sent within a day has none. It asks the server for what was sent to this
+group; your list is not sent. With no answer the result is empty, and the log says so.
+
+| `status` | What happened | Credits |
+|---|---|---|
+| `pending` | the map is being made | held (`credits` is None) |
+| `created` | the map was made. It is in the set after the next load, or after `pages.refresh()` | spent |
+| `nothing_found` | no list and no record on the page — no map | what a failed scan costs |
+| `failed` | the service could not make it. `missing()` gives the address again | none |
+
+To read the new maps in the same run, wait for them:
+
+```python
+while any(sent.status == BuildStatus.PENDING for sent in pages.build_status(urls)):
+    time.sleep(30)
+pages.refresh()
+```
+
+What this means for a list you send every hour:
+
+| Case | What happens | Your code sees | Credits |
+|---|---|---|---|
+| a sign-in or maintenance screen, and nothing found on it | no map | `pending` · `title` when it is sent, then `nothing_found` | 2 |
+| such a screen, and a list or record found on it | a map of that screen | `pending` · `title` when it is sent, then `created` | 10 |
+| an address where nothing was found, in the list again and again | left out for a day, then sent again | `nothing_found` | 2 a day |
+| the script stopped, or runs twice at once | what was sent is made to the end, and nothing is made twice. Two runs at once open the same pages twice | `pending`, then `created` | once |
+| the address of a map you deleted | the group has no map of it, so it is made again. A page moved to another group too, once a day has passed since it was sent | `page_removed` in `pages.events`, then `pending` | 10 |
+| an address taken off your list | its map stays | — | 0 |
+| the browser landed on another page (`/` → `/main.do`, `/login`) | not made | `skipped` · `other_page` · `final_url` | 0 |
+| a blocked or missing page (403 · 404 · 500) | not made | `skipped` · `status` · `http_status` | 0 |
+| a page made in the extension, listed under another address | another page: made once. The page's own address is `page.url` | `pending`, then `created` | 10 |
+| not enough credits | not made | `skipped` · `no_credits` | 0 |
+
+(2 and 10 are what the standard model costs; [Credits](https://olssigo.com/docs/plans.html) has the current numbers.)
+
+Fields your rules need that a new map does not have: look at `page.scan` after `refresh()`, as the example does.
+
+### `check_robots(url)`
+
+```python
+from olssigo import RobotsState, check_robots
+
+check = check_robots(url)                               # before you open the page
+if check.state == RobotsState.DISALLOWED:
+    print(url, check.rule)                              # "Disallow: /board/"
+```
+
+Fetches the site's `robots.txt` and judges the address by it, by the rules for every bot (`User-agent: *`):
+`RobotsCheck(state, rule, crawl_delay)`, `crawl_delay` in seconds. The one request the SDK itself sends to a site you
+read; your API key does not go with it. A site is asked once a day in a process. One that does not answer, or answers
+429 or 5xx, is `UNKNOWN` — never an exception — and is asked again next time. No other function calls it: a page
+robots.txt disallows is yours to leave out.
+
 ## Reading
 
 `page.read(source, *, url=None, page_no=1, units=None, status=None, headers=None, final_url=None, rendered=None)`
@@ -194,8 +364,9 @@ differently in another window, so look at `window_width` with it.
 - `url` — the address you fetched. Default: the page's (from page 2 on, the response's).
 - `page_no` — 2 and up for the next pages (below, "Paging"): their record counts are not compared with the scan.
 - `units` — read only these units (below, "Reading only some units").
-- `rendered` — the HTML came from a browser: its size is compared with the map's drawn page, so a block screen that
-  replaced a page drawn by scripts is `blocked` too. With `False` it is compared with the raw HTML.
+- `rendered` — the HTML came from a browser, or you know that it is the whole page: its size is compared with the
+  map's drawn page, so a block screen that replaced a page drawn by scripts is `blocked` too. With `False` it is
+  compared with the raw HTML.
 
 | `reading.` | |
 |---|---|
@@ -260,7 +431,7 @@ def key_of(page, row):
 |---|---|---|
 | `ok` · `degraded` | the map fits (`degraded`: core fields came back empty, the count changed a lot, or a unit no rebuild could fix does not read — `needs_rescan`) | use the data |
 | `stale` | the map no longer fits the page — also when a list comes back empty. For a page whose list may rightly be empty (no search results, no posts today), look at `unit.records_now` | rescan it in the extension, or rebuild it |
-| `needs_browser` | the plain HTML has no records (the map says so, or the page turned into a script page) — `try_browser` | fetch with a browser |
+| `needs_browser` | a list that was not in the plain HTML at the scan is not in this HTML either (scripts draw it, or it comes only with cookies), or the page turned into a script page — `try_browser` | fetch with a browser, or with [your cookies](#pages-that-need-your-cookies) |
 | `blocked` | 403 · 429 · 503, a challenge page, or a page much smaller than the map's — another screen came instead (a block, check, sign-in or maintenance screen) | change how you fetch; wait `retry_after`. A rescan will not help |
 | `gone` | 404 · 410 | the page is gone — tidy it up in your drawer |
 | `unavailable` | 500 · 502 · 504 | try again later (`retry_after`) |
@@ -439,7 +610,7 @@ rules = Rules(core=("title", "date"), rebuild=RebuildRules(
 ))
 ```
 
-Turn it on in the console too: **Allow the SDK to rebuild maps** on the API key page (off by default; each rebuild
+Turn it on in the console too: **Allow the SDK to make and rebuild maps** on the API key page (off by default; each rebuild
 spends credits like a scan). While it is off, a rebuild is `skipped` with `server_off`.
 
 `reading.should_rebuild` is `True` when all of these hold — it asks nothing and opens nothing:
@@ -513,10 +684,11 @@ it is the screen the rebuilt map is checked on.
 | `skipped` · `blocked` | the page reads as a block screen, gone, unavailable, moved or in need of a browser | none | change how the browser fetches |
 | `skipped` · `status` · `other_page` | the captured page did not answer 200, or is not the page | none | check what the browser opened |
 | `skipped` · `map_changed` | the page's map changed on the server since it was loaded | none | `pages.refresh()`, then rebuild |
-| `skipped` · `server_off` | **Allow the SDK to rebuild maps** is off | none | turn it on in the console |
+| `skipped` · `server_off` | **Allow the SDK to make and rebuild maps** is off | none | turn it on in the console |
 | `skipped` · `no_credits` · `same_page` | not enough credits · the server rebuilt this same screen lately and it was not adopted | none | |
 | `skipped` · `too_many_nodes` | the page has more nodes than the model takes | none | rescan in the extension |
 | `skipped` · `sdk_too_old` · `server` | the page's map is newer than this SDK reads · the server did not answer | none | |
+| `skipped` · `busy` | no place came free in your account's line — a few pages at a time, builds and rebuilds together | none | nothing: a later run sends it |
 
 A rebuild of the page under way, or finished a few minutes ago, is handed back instead of a new one — no second
 charge (`charged` is `False`). A rebuild where the model found none of the units to fix is not `failed`: the map
@@ -642,10 +814,45 @@ When the map caught a wrong pager, turn it off: `Rules(pagination=False)`. The r
 `Rules(list_headers=False)` leaves them out of the result. The verdict, the rows and how they are grouped stay the
 same; `reading.read_without` says `"list_headers"`.
 
+## Pages that need your cookies
+
+Some pages show their list only to a visitor with cookies — after a sign-in, or once a region or a branch is chosen.
+Scan them in the extension as any page, while you are signed in. In your code the SDK takes no cookies: fetch with
+them yourself, and pass what came back.
+
+```python
+session = requests.Session()
+session.cookies.update(cookies)                    # yours: the SDK never sees them
+reading = page.read(session.get(page.url, timeout=30))
+```
+
+In a browser, sign in as you do now and pass the tab: `page.read(tab)`.
+
+- **Pass the response or the tab, not only its HTML.** If the site sent you to its sign-in page, the final address
+  shows it, and the verdict is `moved`.
+- **A sign-in form at the same address is, to the SDK, your page without its list.** It cannot tell a sign-in form
+  from another page. A response gives `needs_browser`. A tab usually gives `stale`, with `should_rebuild` `True`: a
+  rebuild of that screen finds none of your lists and still costs credits. Whether you are still signed in is for
+  your code to check. The same goes for `pages.build()`: a sign-in form at the address you gave costs a scan that found
+  nothing — or makes a map of that form, when a list is found on it.
+- **A short last page** — fewer than half of the scan's records — gives `needs_browser` too, because a page that
+  scripts fill can look the same. `rows()` gives its rows all the same. If you know that the HTML is the whole page,
+  pass `rendered=True`.
+- **`page.hints` was measured without your cookies.** `browser` can be `True` for a page that a plain request with
+  them reads. `sign_in` is usually `None` for such a page, unless **Check with my cookies** was on in the extension
+  at the scan.
+- **What leaves your machine.** `read()` sends nothing of the page. `capture_script()` runs in your signed-in tab, and
+  `rebuild()` or `pages.build()` sends the text it read there to Olssigo, as a scan in the extension does — personal details on the
+  screen included, your cookies not. The script also asks for the page once without cookies; that does not sign you
+  out.
+
+Whether a site lets you collect what is behind its sign-in is yours to check
+([Collecting responsibly](https://olssigo.com/docs/collecting.html#collecting-responsibly)).
+
 ## Events
 
 Events say what happened during a call, whatever the verdict. They ride on what the call returns: `reading.events` ·
-`result.events` (a rebuild or an adopt) · `pages.events` (loading). A verdict is not an event — `reading.verdict`
+`result.events` (a rebuild, an adopt or a build) · `pages.events` (loading). A verdict is not an event — `reading.verdict`
 says it. `e.kind` · `e.page_id` · `e.alias` (the page's name — `None` for a map file) · `e.map_id` · `e.unit` ·
 `e.reasons` · `e.data`; `e.to_dict()` is JSON for your queue.
 
@@ -684,6 +891,7 @@ The events of `page.revert()` go to the logger only.
 | `map_adopted` | warning | a rebuilt map is the page's map (`data.key_changes` — your store should know) |
 | `rebuild_rejected` · `rebuild_skipped` · `rebuild_left_out` · `rebuild_unchecked` · `viewport_mismatch` | warning | not adopted · not sent (`data.reason`) · fixes not used (`data.left_out`) · not checked · captured at another window size |
 | `rebuild_failed` | error | the server could not rebuild it |
+| `build` | warning | one `pages.build()` is back — `data` is `result.to_dict()` |
 | `map_reverted` | info | `page.revert()` |
 
 "Tell me only when it changed" needs the previous verdict — keep it in your store and compare.
@@ -704,10 +912,12 @@ either.
 | `Adopt` | `RebuildRules(adopt=…)` | `NEVER` · `ALWAYS` · `IF_CORE_KEPT` |
 | `RebuildStatus` | `result.status` | `ADOPTED` · `READY` · `REJECTED` · `SKIPPED` · `FAILED` · `PENDING` |
 | `RebuildReason` | `result.reason` · `reading.rebuild_skip.reason` · `RevertRefused.reason` | the table above, and for a revert `NOT_SDK_MAP` · `NOT_FOUND` · `NO_MAP` |
+| `BuildStatus` | `result.status` of `pages.build()` · `pages.build_status()` | `CREATED` · `NOTHING_FOUND` · `PENDING` · `FAILED` · `SKIPPED` |
+| `BuildReason` | `result.reason` of `pages.build()` | `EXISTS` · `OTHER_PAGE` · `STATUS` · `BLANK` · `TOO_MANY_NODES` · `REFUSED` · `NO_CREDITS` · `SERVER_OFF` · `BUSY` · `SERVER` · `SDK_TOO_OLD` |
 | `RebuildUnit` · `LeftOutReason` | `result.units[key]` · `result.left_out[key]` | `KEPT` · `FIXED` · `UNFIXED` · `ADDED` · `NOT_READ` · `CORE_LOST` |
 | `EventKind` | `event.kind` | the table above |
 | `MapRole` | `reading.map_role` | `CURRENT` · `SPARE` |
-| `RobotsState` | `hints.robots` | `ALLOWED` · `DISALLOWED` · `UNKNOWN` |
+| `RobotsState` | `hints.robots` · `check_robots(url).state` | `ALLOWED` · `DISALLOWED` · `UNKNOWN` |
 | `PagerKind` | `hints.pager` · `scan.units[].pager` | `NUMBERED` · `NEXT` · `MORE` |
 | `UnitKind` | `scan.units[].kind` · `reading.units[].kind` | `LIST` · `RECORD` |
 
@@ -718,9 +928,9 @@ argument (`ValueError` · `TypeError`):
 
 | Error | Raised by | When |
 |---|---|---|
-| `KeyRejected` | loading | a wrong or rotated key — make a new one in the console |
+| `KeyRejected` | loading · `pages.build()` | a wrong or rotated key — make a new one in the console |
 | `ServerUnavailable` | loading | no answer and nothing cached |
-| `ServerMismatch` | loading | the server does not take the SDK's requests (a server older than this SDK, or `base_url` pointing elsewhere; `err.path`) |
+| `ServerMismatch` | loading · `pages.build()` | the server does not take the SDK's requests (a server older than this SDK, or `base_url` pointing elsewhere; `err.path`) |
 | `RevertRefused` | `page.revert()` | `err.reason`: `not_sdk_map` · `server_off` · `not_found` · `offline` · `no_map` · `sdk_too_old` |
 | `UnknownMapVersion` | `Page.from_map()` | the map file is newer than this SDK reads |
 | `NoCredits` | — | not enough credits (a rebuild returns it as `skipped`, `no_credits`) |

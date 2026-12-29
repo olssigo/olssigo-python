@@ -423,9 +423,10 @@ class _Maps:
         return Map(body, line)
 
     # ── loading: the server ──────────────────────────────────────────────────────────────────────────────────────────
-    def lines(self, target: Target) -> List[Tuple[Dict[str, Any], Optional[str]]]:
-        """Load (`load`) and give (line, group id) per page of `target` with a map, newest first."""
-        kit, wanted, ids = self.load(target)
+    def lines(self, target: Target, *, now: bool = False) -> List[Tuple[Dict[str, Any], Optional[str]]]:
+        """Load (`load` — `now`: ask without waiting for the interval) and give (line, group id) per page of `target`
+        with a map, newest first."""
+        kit, wanted, ids = self.load(target, ask=now)
         return [(dict(ln), home) for ln, home in kit.scoped(wanted)
                 if ids is None or ln.get("page_id") in ids]
 
@@ -450,11 +451,12 @@ class _Maps:
         state["rev"] = int(state.get("rev") or 0) + 1
         self._cache.put_sync(state)
 
-    def load(self, target: Target) -> Tuple[_Kit, Optional[Set[Optional[str]]], Optional[Set[str]]]:
-        """Ask for what changed since the cursor when `sync_after` has passed (one request for every target loaded),
-        load the list of `target` when it is not loaded (and of any target whose groups changed), then batch-download
-        the current and spare map files of `target` that are not cached. With no answer, the lines already loaded are
-        used (`cached_maps`); a target never loaded raises."""
+    def load(self, target: Target, *,
+             ask: bool = False) -> Tuple[_Kit, Optional[Set[Optional[str]]], Optional[Set[str]]]:
+        """Ask for what changed since the cursor when `sync_after` has passed, or at once with `ask` (one request for
+        every target loaded), load the list of `target` when it is not loaded (and of any target whose groups changed),
+        then batch-download the current and spare map files of `target` that are not cached. With no answer, the lines
+        already loaded are used (`cached_maps`); a target never loaded raises."""
         with self._lock:
             state = self._state()
             before = {k: (ln.get("map") or {}).get("map_id") for k, ln in state["pages"].items()}
@@ -462,7 +464,7 @@ class _Maps:
             self._gone = {}
             changed = synced = False
             now = time()
-            if state.get("cursor") and (state.get("next") or now >= (state.get("sync_after") or 0)):
+            if state.get("cursor") and (state.get("next") or ask or now >= (state.get("sync_after") or 0)):
                 try:
                     self._changes(state)
                     synced = True

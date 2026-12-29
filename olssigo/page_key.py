@@ -5,12 +5,14 @@ A page key is `{host}{path}#token`, made by the extension; the SDK never makes o
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
 from olssigo import urls
 
-__all__ = ["page_base", "is_page_key", "base_of", "pairs", "on_page", "fits", "find", "Found"]
+__all__ = ["page_base", "is_page_key", "base_of", "pairs", "address_id", "page_params", "on_page", "fits", "find",
+           "Found"]
 
 #: How many characters a key's token has, and which.
 TOKEN_CHARS = 12
@@ -100,6 +102,23 @@ def pairs(url: Optional[str]) -> List[str]:
     """P3: the query pairs of an address as text, sorted, without repeats or empty values."""
     parsed = _parse(url)
     return _pairs_of(parsed[1]) if parsed else []
+
+
+def address_id(url: Optional[str]) -> Optional[str]:
+    """P8: the address as the server names it back — the SHA-256 of its base and pairs, the same however it is written.
+    None when it is no http(s) address."""
+    parsed = _parse(url)
+    if parsed is None:
+        return None
+    return hashlib.sha256("\n".join([parsed[0], *_pairs_of(parsed[1])]).encode("utf-8")).hexdigest()
+
+
+def page_params(template: Optional[str]) -> List[str]:
+    """The query names that hold the page number in a pager's address template — value exactly `{v}`. A saved address
+    leaves them out."""
+    query = template.partition("?")[2].partition("#")[0] if isinstance(template, str) else ""
+    pieces = [piece.partition("=") for piece in query.split("&")]
+    return [name for name, _, value in pieces if name and value == "{v}"]
 
 
 def on_page(key: Any, url: Optional[str]) -> bool:

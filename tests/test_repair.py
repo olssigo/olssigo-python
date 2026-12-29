@@ -26,7 +26,7 @@ def two(m):
     m = copy.deepcopy(m)
     m["extract"]["records"] = [{"record_id": "rec_0", "key": REC, "selector": "section > h2", "fields": [
         {"key": "title", "selector": ":self", "type": "TEXT", "attr": "text", "is_hidden": False, "subtype": None,
-         "role": None, "votes": None, "margin": None, "inferred": True}], "headings": [], "actions": [],
+         "role": None, "margin": None}], "headings": [], "actions": [],
         "name": None, "renamed": False, "off": False}]
     m["meta"]["baseline"]["units"]["rec_0"] = {"match_count": 1, "fields": {"title": {"match_rate": 1}}}
     return m

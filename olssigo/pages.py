@@ -4,13 +4,15 @@ page you scanned: its address, the hints for fetching it, what the scan saw, and
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Tuple, Union
 
 from olssigo.events import Event
 from olssigo import page_key
+from olssigo.errors import ServerUnavailable
 from olssigo.plan import FetchHints, ScanFacts, fetch_hints_of, scan_of
 from olssigo.response import map_address
-from olssigo.results import LastRebuild, Reading, RebuildResult
+from olssigo.constants import BuildStatus
+from olssigo.results import BuildResult, LastRebuild, Reading, RebuildResult
 from olssigo.rules import Rules, switch_fields
 
 __all__ = ["PageSet", "Page"]
@@ -209,6 +211,30 @@ class Page:
         return self._client._adopt(self, result)
 
 
+def _capture_of(captured: Any) -> Mapping[str, Any]:
+    """What `pages.capture_script()` gave in the browser: its text, or what your code already read of it."""
+    if captured is None:
+        raise ValueError("the capture script gave back nothing — was the browser on the page?")
+    if not isinstance(captured, (str, Mapping)):
+        raise TypeError("pages.build() takes what pages.capture_script() returned in your browser, not a "
+                        f"{type(captured).__name__}")
+    try:
+        shot = json.loads(captured) if isinstance(captured, str) else captured
+    except ValueError:
+        shot = None
+    if not isinstance(shot, Mapping) or not isinstance(shot.get("nodes"), list) or \
+            not isinstance(shot.get("page"), Mapping):
+        raise ValueError("captured must be what pages.capture_script() returned — page.capture_script() is for "
+                         "reading.rebuild()")
+    return shot
+
+
+def _listed(urls: Any) -> List[str]:
+    if isinstance(urls, (str, bytes, Mapping)) or not isinstance(urls, Iterable):
+        raise TypeError(f"urls is a list of addresses, not {type(urls).__name__}")
+    return list(urls)
+
+
 def _units(units: Any) -> Optional[Tuple[str, ...]]:
     """`units=`: None (every unit), else the unit keys — given as keys, `ScanUnit`s or `UnitReading`s."""
     if units is None:
@@ -259,7 +285,8 @@ def _offline_read(page: Page, got: Mapping[str, Any], url: str, page_no: int,
 class PageSet:
     """The pages one `olssigo.group()` or `olssigo.pages()` loaded, with the `rules` they are read by — `for page in
     pages`, `len(pages)`. `refresh()` learns what changed in the extension; `find(url)` the pages an address belongs
-    to; `events` what loading did (`cached_maps` · `map_not_loaded` · `throttled` · `map_refreshed` …)."""
+    to; `missing(urls)` · `capture_script()` · `build()` · `build_status(urls)` make first maps from code; `events` what
+    loading did (`cached_maps` · `map_not_loaded` · `throttled` · `map_refreshed` …)."""
 
     def __init__(self, client: Any, target: Tuple[str, Any], rules: Rules) -> None:
         self._client = client
@@ -267,16 +294,20 @@ class PageSet:
         self.rules = rules
         self._pages: List[Page] = []
         self.events: List[Event] = []
+        self._ask = False                         # a map was made since the last load — the next one asks at once
         self.refresh()
 
     def refresh(self) -> "PageSet":
         """Ask the server what changed (new scans, rescans, edits, deleted pages, pages moved between groups) — only
         once the interval the server gives has passed (kept in the cache folder, shared by processes), then only for
-        what changed. The rules stay. Returns this set."""
-        lines, events = self._client._load(self._target)
-        self._pages = [Page(self._client, line, self.rules) for line in lines]
-        self.events = events
+        what changed. After a `build()` that made a map it asks at once. The rules stay. Returns this set."""
+        self.events = self._load(self._ask)
         return self
+
+    def _load(self, now: bool) -> List[Event]:
+        lines, events = self._client._load(self._target, now)
+        self._pages, self._ask = [Page(self._client, line, self.rules) for line in lines], False
+        return events
 
     def find(self, url: str) -> Tuple[Page, ...]:
         """The pages of this set that `url` is — none, one, or several. Of the pages on the address's path, those whose
@@ -287,6 +318,122 @@ class PageSet:
         lines = [{"key": p.page_key, "url": map_address(p.page_key, p.url),
                   "extracted_at": p._line.get("extracted_at"), "_page": p} for p in self._pages]
         return tuple(line["_page"] for line in page_key.find(url, lines).candidates)
+
+    # ── first maps from code ──
+    def missing(self, urls: Iterable[str]) -> List[str]:
+        """The addresses of `urls` to make a map for: this set has no page for them, and none is being made. As you gave
+        them, in your order. The same address is the same host, path and query pairs (their order, `www.` and empty
+        values aside); a page number (`page=2`) does not make another. An address given twice comes once, an empty line
+        not at all; what is no address comes back too.
+
+        An address sent with `build()` within a day, from any machine, is left out while its map is being made, and when
+        nothing was found on it: `build_status()` says which, the log how many. One that `failed` comes at once again.
+
+        When one has no page the server is asked, even within the sync interval — another machine or the extension may
+        have made it (the set has it then, and `events` gains what that load did). With no answer the pages already
+        loaded are used."""
+        left = [url for url, page in self._found(_listed(urls)).items() if page is None]
+        if not left:
+            return left
+        kind, group = self._target
+        sent = self._sent(group) if kind == "group" else {}
+        self.events = self.events + self._load(True)
+        left = [url for url, page in self._found(left).items() if page is None]
+        told = {url: sent.get(page_key.address_id(url) or "", (None,))[0] for url in left}
+        out = [status for status in told.values() if status in (BuildStatus.PENDING, BuildStatus.NOTHING_FOUND)]
+        if out:
+            each = ", ".join(f"{out.count(status)} {status}" for status in sorted(set(out)))
+            self._client._warning(f"missing: left out {len(out)} without a map that were sent within a day ({each}) — "
+                                  "pages.build_status(urls) has each")
+        return [url for url in left if told[url] not in out]
+
+    def _sent(self, group: str) -> Dict[str, Tuple[BuildStatus, Optional[int]]]:
+        """What was sent to `group` within a day. Nothing when the server does not answer: your script goes on, and one
+        sent again is not made again."""
+        try:
+            return self._client._builds_sent(group)
+        except ServerUnavailable as err:
+            self._client._warning(f"what was sent within a day is not known: {err}")
+            return {}
+
+    def _found(self, urls: Iterable[str]) -> Dict[str, Optional[Page]]:
+        """Each address once, the first as given, with its page — None when the set has none."""
+        saved: Dict[Optional[str], List[Tuple[Page, List[str]]]] = {}
+        for page in self._pages:
+            address = map_address(page.page_key, page.url)
+            saved.setdefault(page_key.page_base(address), []).append((page, page_key.pairs(address)))
+        out: Dict[str, Tuple[str, Optional[Page]]] = {}
+        for url in urls:
+            if not isinstance(url, str):
+                raise TypeError(f"urls holds addresses (text), not {url!r}")
+            if not url.strip():
+                continue
+            base, mine = page_key.page_base(url), page_key.pairs(url)
+            here = saved.get(base, []) if base is not None else []
+            found = next((page for page, theirs in here if self._same(page, theirs, mine)), None)
+            out.setdefault(page_key.address_id(url) or url.strip(), (url, found))
+        return dict(out.values())
+
+    def _same(self, page: Page, saved: List[str], given: List[str]) -> bool:
+        """The pairs given are the page's — but for the page number its saved address leaves out."""
+        if not set(saved) <= set(given):
+            return False
+        more = [pair.partition("=")[0] for pair in given if pair not in saved]
+        return not more or set(more) <= set(self._client._page_params(page))
+
+    def capture_script(self) -> str:
+        """The capture script for `build()`: run it in your browser, on the page, in a window of 1440×900 or the like —
+        `tab.evaluate(script)` (Playwright, Puppeteer), `driver.execute_script("return " + script)` (Selenium) — and
+        give `build()` the text (JSON) it returns. Besides what `page.capture_script()` collects for a rebuild it asks
+        the site for robots.txt, and scrolls the window to the bottom once and back. It leaves nothing behind in the
+        page. No request to Olssigo."""
+        return self._client._build_script()
+
+    def build(self, captured: Union[str, Mapping[str, Any]], *, url: str, force: bool = False) -> BuildResult:
+        """Send `url` to have its first map made from `captured` — what `pages.capture_script()` returned, run in your
+        browser on that page — and return once the server has taken it: `pending`. The map is made on the server and
+        goes into this set's group; `build_status()` tells how far it is, and the next load brings it in. It costs what
+        a scan costs, and needs "Allow the SDK to make and rebuild maps" on in the console. The HTML is not sent.
+
+        Nothing is sent (`skipped`) for a page the set already has, one that did not answer 200, another page than
+        `url`, one with nothing on it, or one with too many nodes. The same address in the same group is made once,
+        however many machines send it: sent again, it gives the earlier one's result for 0 credits. The server keeps a
+        few of your pages in line; with the line full this call waits for a place, for ten minutes at most (then
+        `skipped`, `busy`). What happens to one page is never an exception: only a wrong key, group or argument is.
+
+        `force=True` sends an address again within a day of `nothing_found`, and spends the credits again. For the same
+        page the model gives the same answer — it helps only when the page has changed.
+
+        `build()` measures what a scan in the extension measures by default. Two things differ:
+        https://github.com/olssigo/olssigo-python/blob/main/docs/guide.md#pagehints"""
+        group, shot = self._group(), _capture_of(captured)
+        if not isinstance(url, str) or not url.strip():
+            raise TypeError(f"url is the address you opened, not {url!r}")
+        if not isinstance(force, bool):
+            raise TypeError(f"force is True or False, not {type(force).__name__}")
+        exists = any(page is not None for page in self._found([url]).values())
+        result = self._client._build(shot, url, group, exists, force)
+        self._ask = self._ask or result.status is BuildStatus.CREATED
+        return result
+
+    def build_status(self, urls: Iterable[str]) -> List[BuildResult]:
+        """What became of the addresses of `urls` sent with `build()` within a day, from any machine: a `BuildResult`
+        for each, in your order — `pending` (being made), `created`, `nothing_found` or `failed`, and the `credits` it
+        spent. What the screen was (`title` …) is told only by `build()`. An address not sent within a day has none.
+        With no answer from the server the list is empty, and the log says so. After a `created` the set does not have
+        yet, `refresh()` asks at once."""
+        found = self._found(_listed(urls))
+        sent = self._sent(self._group())
+        told = {url: sent[who] for url, who in ((url, page_key.address_id(url)) for url in found) if who in sent}
+        self._ask = self._ask or any(status is BuildStatus.CREATED and found[url] is None
+                                     for url, (status, _) in told.items())
+        return [BuildResult(status, url=url, credits=credits) for url, (status, credits) in told.items()]
+
+    def _group(self) -> str:
+        kind, group = self._target
+        if kind != "group":
+            raise ValueError("these pages were loaded by Page ID — load the group the map goes into: olssigo.group(…)")
+        return group
 
     def __iter__(self) -> Iterator[Page]:
         return iter(list(self._pages))

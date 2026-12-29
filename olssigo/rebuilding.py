@@ -110,13 +110,8 @@ class _Rebuilds:
             client._event("rebuild_skipped", map_id, (why,), data={"reason": reason})
             raise Refused(why, reason)
 
-        self._page_of(captured, key, refuse)
-        limit = self._node_limit(raw, ask=False)          # a model list already received — none is asked for here
-        if limit is not None and len(captured["nodes"]) > limit:
-            refuse("too_many_nodes", f"the captured page has {len(captured['nodes'])} nodes; the model takes {limit}")
-        if captured.get("truncated") is True:     # the capture stopped at the limit — a page that large is not rebuilt
-            refuse("too_many_nodes", "the captured page has more nodes than the model takes (the capture stopped at "
-                                     "its limit)")
+        page_of(captured, key, refuse)
+        size_of(captured, self._node_limit(raw, ask=False), refuse)   # by a model list already received, if any
         units = self._unread(captured, raw, key, map_id, retry_every, force, refuse, chosen, rules, when)
         page_key = (the_map.head or {}).get("page_key") if isinstance(the_map, Map) else None
         with self._rescan_lock:
@@ -139,15 +134,6 @@ class _Rebuilds:
                     left = self._in_flight.pop(page_key, 1) - 1
                     if left:
                         self._in_flight[page_key] = left
-
-    @staticmethod
-    def _page_of(captured: Mapping[str, Any], key: Optional[str], refuse: Any) -> None:
-        """Refuse a capture that is not a 200 of the map's page."""
-        status = captured.get("status")
-        if status is not None and status != 200:
-            refuse("status", f"the captured page answered {status}, not 200")
-        if not on_page(key, captured.get("url")):
-            refuse("other_page", f"the captured page ({captured.get('url')}) is not this map's page ({key})")
 
     @staticmethod
     def _screen_read(captured: Mapping[str, Any], raw: Mapping[str, Any], key: Optional[str],
@@ -246,6 +232,8 @@ class _Rebuilds:
         if isinstance(err, _Coded) and err.code == "unknown_units":
             refuse("map_changed", "the server's map of this page changed since it was loaded (a unit turned off or "
                                   "rescanned in the extension) — call pages.refresh()")
+        if isinstance(err, _Coded) and err.code in ("too_many_open_jobs", "queue_full"):
+            refuse("busy", "no place came free in your account's line — a later rebuild() sends it")
         if isinstance(err, _Coded) and err.status == 426:
             refuse("sdk_too_old", "the server takes rebuilds of this map only from a newer SDK — upgrade olssigo")
         if isinstance(err, NoCredits):
@@ -342,7 +330,7 @@ class _Rebuilds:
             client._event("rebuild_skipped", map_id, (why + " — the open rebuild is kept for the next call",),
                           data={"reason": reason, "ticket": ticket.to_dict()})
             raise Refused(why, reason)
-        self._page_of(captured, key, refuse)
+        page_of(captured, key, refuse)
         self._screen_read(captured, the_map.raw, key, refuse, rules)
         screen = _screen_of(captured)
         self._keep_screen(ticket.id, screen)          # `adopt()` of a `ready` one checks again on it when needed
@@ -682,6 +670,24 @@ class _Rebuilds:
         return back
 
 
+def page_of(captured: Mapping[str, Any], key: Optional[str], refuse: Callable[[str, str], None]) -> None:
+    """Refuse a capture that is not a 200 of the page `key` names (a page key or its base)."""
+    status = captured.get("status")
+    if status is not None and status != 200:
+        refuse("status", f"the captured page answered {status}, not 200")
+    if not on_page(key, captured.get("url")):
+        refuse("other_page", f"the captured page ({captured.get('url')}) is not this map's page ({key})")
+
+
+def size_of(captured: Mapping[str, Any], limit: Optional[int], refuse: Callable[[str, str], None]) -> None:
+    """Refuse a capture with more nodes than the model takes (`limit`, when known), or one that stopped at its own."""
+    if limit is not None and len(captured["nodes"]) > limit:
+        refuse("too_many_nodes", f"the captured page has {len(captured['nodes'])} nodes; the model takes {limit}")
+    if captured.get("truncated") is True:             # the capture stopped at the limit — a page that large is not sent
+        refuse("too_many_nodes", "the captured page has more nodes than the model takes (the capture stopped at "
+                                 "its limit)")
+
+
 def _candidate_map(ticket: Ticket, state: Mapping[str, Any]) -> Map:
     """The candidate map of a done state, as a page's map."""
     return Map(state["map"], {"page_id": ticket.page_id, "page_key": ticket.page_key, "url": ticket.url,
@@ -718,7 +724,7 @@ def _rendered_elements(captured: Mapping[str, Any]) -> Optional[int]:
     return count
 
 
-def _material_of(captured: Mapping[str, Any]) -> Dict[str, Any]:
+def material_of(captured: Mapping[str, Any]) -> Dict[str, Any]:
     """What the server measures the candidate from — the structure of the page fetched without cookies (tags,
     classes, positions, value shape steps; no text, no addresses), its status, the node numbers of next-page
     links and the size of the captured screen (its element count). Without a structure (not fetched, too large) it
@@ -752,7 +758,7 @@ def _rescan_body(raw: Mapping[str, Any], map_id: Optional[str], captured: Mappin
     body: Dict[str, Any] = {"map_id": map_id, "url": _path_only(captured.get("url")), "nodes": captured["nodes"],
                             "hidden_nodes": captured.get("hidden_nodes") or [],
                             "viewport": viewport, "scroll": captured.get("scroll") or {"x": 0, "y": 0},
-                            "material": _material_of(captured), "units": list(units),
+                            "material": material_of(captured), "units": list(units),
                             "accept_added": True}
     model = ((raw.get("meta") or {}).get("made_by") or {}).get("model")
     if model:

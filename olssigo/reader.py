@@ -270,8 +270,9 @@ def read(html: Union[str, bytes], the_map: Any, url: str, *, status: Optional[in
       headers add bot-protection evidence and `Retry-After`.
     - `final_url`: where redirects ended; landing on a page other than the map's is `moved`.
     - `page_no`: page of a paged list; from page 2 on, record counts are not compared with the scan.
-    - `rendered`: the HTML came from a browser, so it is never `needs_browser`, and the page's size is compared with
-      the map's rendered page — pass `True` for browser HTML, so a block screen of a script-drawn page is `blocked`.
+    - `rendered`: the HTML came from a browser (or you know that it is the whole page), so it is never
+      `needs_browser`, and the page's size is compared with the map's rendered page — pass `True` for browser HTML, so
+      a block screen of a script-drawn page is `blocked`.
     - `on_event`: your event handler for this read (default: the `olssigo` logger).
     - `thresholds`: overrides of `olssigo.settings.REISSUE_THRESHOLDS`.
     - `pagination=False`: read without the map's pagers (no `pagination`, no "pager gone"); `list_headers=False`: leave
@@ -389,6 +390,7 @@ class _Units:
         self.has_core: List[bool] = []              # per unit: it has a core field
         self.warnings: List[Event] = []
         self.raw_flags: List[Any] = []
+        self.held: List[bool] = []                  # per set the scan did not find in the plain HTML: this HTML has it
         self.nothing_everywhere = True
         self.baseline_had_records = False
         self.empty_scopes: List[bool] = []          # per set: the list's box matched but holds no records
@@ -462,6 +464,11 @@ class _Units:
             unit_words.append(word)
             access: Any = self.unit_access.get(s.id) if isinstance(self.unit_access.get(s.id), Mapping) else {}
             self.raw_flags.append(access.get("in_raw_html"))
+            count = "match_count" if single else "record_count"
+            if access.get("in_raw_html") is False:
+                was, now = base.get(count), obs.get(count)
+                self.held.append(word == "ok" and was is not None and now is not None
+                                 and now >= was * self.limits["record_ratio_low"])
             self.empty_scopes.append(not single and (obs.get("list_count") or 0) > 0 and obs.get("record_count") == 0)
             if base.get("match_count" if single else "record_count") != 0:
                 self.baseline_had_records = True
@@ -519,10 +526,12 @@ class _Units:
                            "links_not_addresses": not_addresses, "signals": signals})
 
     def needs_browser(self, scripts: bool) -> bool:
-        """Whether the records are missing only because the HTML was not rendered: a browser-only map, or every box
-        present but empty on a page with scripts. A redesign whose boxes are gone stays `stale`."""
+        """Whether the records are missing only because of how the HTML was fetched: a set the scan did not find in the
+        plain HTML is not in this HTML either (it does not read `ok`, or has fewer than `record_ratio_low` of the
+        scan's records), or every box is present but empty on a page with scripts. A redesign whose boxes are gone
+        stays `stale`."""
         if False in self.raw_flags:
-            return True
+            return not all(self.held)
         if any(f is None for f in self.raw_flags) and self.nothing_everywhere and self.baseline_had_records \
                 and self.words:
             return True

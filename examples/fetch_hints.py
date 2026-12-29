@@ -1,6 +1,6 @@
 """Fetch each page as its hints say (`page.hints`): plain HTTP, or a browser like the scan's, with each site's delay.
 The hints were measured once in the map maker's browser — your address may still be blocked, so when a read says a
-browser may do (`reading.try_browser`), fetch once more with one. The SDK never fetches; this is yours.
+browser may do (`reading.try_browser`), fetch once more with one. The SDK never fetches your pages; this is yours.
 
     pip install olssigo requests
     python fetch_hints.py

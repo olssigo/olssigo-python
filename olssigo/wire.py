@@ -70,7 +70,8 @@ class _Throttled(_Answer):
 class _Coded(_Answer):
     """A refusal the caller turns into its own error — 403 `not_sdk_map` · `rescans_off`, 409 `candidate_changed`,
     422 `node_limit_exceeded` · `unknown_units` (a rebuild's unit keys the server's map does not read), 426
-    `client_too_old` · `client_outdated` (said as "upgrade"), 429 `same_page`."""
+    `client_too_old` · `client_outdated` (said as "upgrade"), 429 `same_page` · `too_many_open_jobs` (after the
+    retries), 503 `queue_full`."""
 
     def __init__(self, status: int, code: Optional[str], path: str = "") -> None:
         super().__init__(f"{status} {code}")
@@ -116,14 +117,18 @@ class _Wire:
         `patient=False` a 429 is `_Throttled` at once."""
         return self.request("GET", path, params, paced=paced, patient=patient)
 
-    def post(self, path: str, body: Any = None, *, paced: bool = False, again: bool = False) -> Any:
+    def post(self, path: str, body: Any = None, *, paced: bool = False, again: bool = False,
+             line_retries: Optional[int] = None, waiting: Optional[Callable[[], None]] = None) -> Any:
         """POST a gzipped JSON body (node lists are large). Same answers as `get`, plus `NoCredits` for 402 and
         `_Coded` for the refusals the caller handles. `again`: a read that gives the same however often it is sent —
-        tried again like a GET."""
-        return self.request("POST", path, None, body=body, paced=paced, again=again)
+        tried again like a GET. `line_retries`: how often to ask for a place in the account's full line — `waiting` is
+        called before each wait for one."""
+        return self.request("POST", path, None, body=body, paced=paced, again=again, line_retries=line_retries,
+                            waiting=waiting)
 
     def request(self, method: str, path: str, params: Optional[Mapping[str, Any]] = None, *, body: Any = None,
-                paced: bool = False, patient: bool = True, again: bool = False) -> Any:
+                paced: bool = False, patient: bool = True, again: bool = False,
+                line_retries: Optional[int] = None, waiting: Optional[Callable[[], None]] = None) -> Any:
         query = {k: v for k, v in (params or {}).items() if v is not None}
         url = self.base_url + path + (f"?{urllib.parse.urlencode(query)}" if query else "")
         headers = dict(self._headers)
@@ -133,6 +138,7 @@ class _Wire:
             # sent as binary so a gateway passes it through untouched; the server unpacks it
             headers.update({"Content-Type": "application/gzip", "Content-Encoding": "gzip"})
         retries = 0
+        in_line = 0                  # waits for a place in the account's full line — counted apart from the other 429s
         tried = 0                    # GETs (and `again` POSTs) tried again after no answer or a 5xx
         again = again or method == "GET"
         while True:
@@ -155,14 +161,23 @@ class _Wire:
                 raise _Coded(status, "unknown_units", path)      # a unit key the server's map no longer reads
             if status == 429:
                 asked = _retry_after(answer_headers)
-                wait = settings.RATE_LIMIT_BACKOFF_SECONDS * (2 ** retries) if asked is None else asked
+                line_full = code == "too_many_open_jobs"
+                waited = in_line if line_full else retries
+                wait = settings.RATE_LIMIT_BACKOFF_SECONDS * (2 ** waited) if asked is None else asked
                 if not patient:
                     raise _Throttled(wait)
-                if retries >= settings.RATE_LIMIT_RETRIES:
+                if waited >= (line_retries if line_full and line_retries is not None else settings.RATE_LIMIT_RETRIES):
+                    if line_full:
+                        raise _Coded(status, code, path)
                     raise ServerUnavailable(f"The map server kept answering 429 (too many requests) for {path}.")
                 if wait > settings.RETRY_AFTER_MAX_SECONDS:     # judged on what was asked, before the spread
                     raise ServerUnavailable(f"The map server asked to wait {wait:.0f}s (429) for {path}.")
-                retries += 1
+                if line_full:
+                    in_line += 1
+                    if waiting is not None:
+                        waiting()
+                else:
+                    retries += 1
                 sleep(_spread(wait) if asked is None else _later(wait))
                 continue
             _refused(status, code, path)
@@ -221,6 +236,8 @@ def _refused(status: int, code: Optional[str], path: str) -> None:
         raise _Coded(status, code, path)
     if status == 422 and code == "node_limit_exceeded":
         raise _Coded(status, code, path)
+    if status == 503 and code == "queue_full":        # everyone's line is too long: not taken
+        raise _Coded(status, code, path)
     if status == 426:                                 # this SDK is too old: for a write (its map version), or at all
         raise _Coded(status, code or "client_too_old", path)
     if status in (401, 403):
@@ -240,7 +257,9 @@ def _refused(status: int, code: Optional[str], path: str) -> None:
         # Redirects are not followed — the key must never travel to another address.
         raise ServerUnavailable(f"The map server answered {status} (a redirect, not followed) for {path}.")
     if status >= 400:
-        raise OlssigoError(f"The map server refused the request ({status} {code or ''}) for {path}.")
+        refused = OlssigoError(f"The map server refused the request ({status} {code or ''}) for {path}.")
+        refused._status, refused._code = status, code
+        raise refused
 
 
 class _Headers(dict):

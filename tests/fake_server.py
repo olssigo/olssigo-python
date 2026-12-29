@@ -18,7 +18,12 @@ It keeps pages, their maps, groups and page → group relations in memory and an
   it (`repaired`), and one it has not — or named in `without` (state: `?without=a,b`; adopt: the body) — stays as it
   was with `unrepaired_at` (`unrepaired`). The state says which (`units`). With `accept_added` in the submit, a unit of
   the built map whose baseline names an `unrepaired` one (`replaces`) is added after them — unless named in `without` —
-  and the state lists it (`added`).
+  and the state lists it (`added`);
+- builds: submit an address with no map yet (one per group · address · query pairs: under way, its map still there, or
+  nothing found within a day gives the earlier one, `deduped` — `force` passes the last). It stays `queued` until
+  `make_builds()`; a finished one puts the page in the group. The list of what was sent to a group
+  (`GET /v1/sdk/builds`) names each address by its `address_id`, the last one of each, newest first, whatever the
+  switch; `builds.clear()` is a day later.
 
 Each page keeps up to `per_page` extractions; every line carries `spares` (the other live ones, newest first).
 Failures are injected per request (`fail`), or the whole server is stopped. Every `start()` points the SDK's cache
@@ -46,7 +51,7 @@ import urllib.parse
 import uuid
 
 from olssigo import settings
-from olssigo.page_key import TOKEN_ALPHABET, TOKEN_CHARS, page_base
+from olssigo.page_key import TOKEN_ALPHABET, TOKEN_CHARS, address_id, page_base, pairs
 from olssigo.reader import unit_keys
 
 _CACHES = tempfile.mkdtemp(prefix="olssigo-tests-")
@@ -132,8 +137,8 @@ class FakeServer:
         self.rescan_builder: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Optional[Dict[str, Any]]]] = None
         self.rescan_dedupe = True                        # same page while one is open or just finished → same id
         self.says_added = True                           # False: a server that does not name what it added
-        #: The account's switch "Allow the SDK to rebuild maps" (the API key page). The real default is off; the tests
-        #: here are about rebuilding, so it starts on — False answers every write door 403 `rescans_off`.
+        #: The account's switch "Allow the SDK to make and rebuild maps" (the API key page). The real default is off;
+        #: the tests here are about rebuilding, so it starts on — False answers every write door 403 `rescans_off`.
         self.rescans_on = True
         self.credits: Optional[int] = None               # None = never runs out; each accepted rescan costs one
         self.credits_spent = 0
@@ -143,8 +148,13 @@ class FakeServer:
         self.served_hashes: List[str] = []
         #: True — every submit is refused 429 `same_page` (this screen was already rebuilt and not adopted).
         self.same_page = False
-        #: Injected answers: (predicate on the request path, status, headers, error code) — used once each, in order.
-        self.failures: List[Tuple[Callable[[str], bool], int, Dict[str, str], Optional[str]]] = []
+        self.builds: Dict[str, Dict[str, Any]] = {}      # build id → {id, status, credits_used, url, group, page_key}
+        self.build_bodies: List[Dict[str, Any]] = []     # every POST /v1/sdk/builds body, as received
+        self.builds_page_size = 100
+        #: The map a build gives, from its body — None: nothing found; `"failed"`; `"queued"`: still being made.
+        self.build_maker: Callable[[Dict[str, Any]], Any] = lambda body: None
+        #: Injected answers: (predicate on the path and method, status, headers, error code) — used once each, in order.
+        self.failures: List[Tuple[Callable[[str, str], bool], int, Dict[str, str], Optional[str]]] = []
         self._httpd: Optional[_Server] = None
         self._thread: Optional[threading.Thread] = None
         self._url: Optional[str] = None
@@ -376,10 +386,11 @@ class FakeServer:
             self.rev += 1
 
     def fail(self, status: int, *, path: str = "/v1/sdk/", times: int = 1, headers: Optional[Dict[str, str]] = None,
-             exact: bool = False, code: Optional[str] = "injected") -> None:
+             exact: bool = False, code: Optional[str] = "injected", method: Optional[str] = None) -> None:
         """The next `times` requests whose path starts with (or, `exact`, equals) `path` get this status, with the error
-        `code` (None: an answer without one, as a gateway gives)."""
-        test = (lambda p: p == path) if exact else (lambda p: p.startswith(path))
+        `code` (None: an answer without one, as a gateway gives). `method`: only the ones sent with it."""
+        def test(p: str, m: str) -> bool:
+            return (p == path if exact else p.startswith(path)) and method in (None, m)
         with self.lock:
             self.failures.extend([(test, status, dict(headers or {}), code)] * times)
 
@@ -424,7 +435,7 @@ class FakeServer:
         with self.lock:
             self.requests.append(Request(path, query, headers, method, payload))
             for index, (test, status, extra, code) in enumerate(self.failures):
-                if test(path):
+                if test(path, method):
                     del self.failures[index]
                     return status, extra, ({"code": code} if code is not None else {"message": "Not Found"})
             if headers.get("Authorization") != f"Bearer {self.key}":
@@ -438,6 +449,8 @@ class FakeServer:
                 return self._sync(query.get("since"), query.get("group"), query.get("pages"))
             if path == "/v1/sdk/models":
                 return 200, {}, {"models": self.models}
+            if path == "/v1/sdk/builds":
+                return self._builds_sent(query)
             if path.startswith("/v1/sdk/rescans/"):
                 return self._rescan_state(path.rsplit("/", 1)[1], query.get("without"))
             if path.startswith("/v1/sdk/maps/"):
@@ -475,6 +488,8 @@ class FakeServer:
             return 403, {}, {"code": "rescans_off", "message": "Rebuilding maps with the SDK is off for this account."}
         if path == "/v1/sdk/rescans":
             return self._rescan(payload)
+        if path == "/v1/sdk/builds":
+            return self._build(payload)
         if path.startswith("/v1/sdk/rescans/") and path.endswith("/adopt"):
             return self._adopt(path.split("/")[-2], payload)
         if path.startswith("/v1/sdk/rescans/") and path.endswith("/decline"):
@@ -482,6 +497,74 @@ class FakeServer:
         if path.startswith("/v1/sdk/maps/") and path.endswith("/revert"):
             return self._revert(path.split("/")[-2])
         return 404, {}, {"code": "route_not_found"}
+
+    def _build_group(self, given: str) -> Optional[str]:
+        if self._scope(given) is None:
+            return None
+        return given if given in {g["id"] for g in self.groups} else \
+            DEFAULT_GROUP if given == "default" else self._named(given)[0]
+
+    def _last_build(self, group: str, url: str) -> Optional[Dict[str, Any]]:
+        """The address's last one — None when its map was deleted."""
+        sent = [b for b in self.builds.values()
+                if (b["group"], page_base(b["url"]), pairs(b["url"])) == (group, page_base(url), pairs(url))]
+        if not sent or sent[-1]["status"] == "done" and not (self.pages.get(sent[-1]["page_key"]) or {}).get("map"):
+            return None
+        return sent[-1]
+
+    def _builds_sent(self, query: Dict[str, str]) -> Tuple[int, Dict[str, str], Any]:
+        group = self._build_group(query.get("group") or "")
+        if group is None:
+            return 400, {}, {"code": "bad_request"}
+        last: Dict[str, Dict[str, Any]] = {}
+        for b in self.builds.values():
+            if b["group"] == group:
+                last.pop(address_id(b["url"]) or "", None)
+                last[address_id(b["url"]) or ""] = b
+        lines = [{"address_id": who, "status": b["status"], "credits_used": b["credits_used"]}
+                 for who, b in reversed(last.items())]
+        start = int(query.get("cursor") or 0)
+        more = start + self.builds_page_size < len(lines)
+        return 200, {}, {"builds": lines[start:start + self.builds_page_size],
+                         "next_cursor": str(start + self.builds_page_size) if more else None}
+
+    def make_builds(self) -> None:
+        """The server's workers: what is in line is made (`build_maker`)."""
+        with self.lock:
+            for build in list(self.builds.values()):
+                self._make(build)
+
+    def _build(self, payload: Dict[str, Any]) -> Tuple[int, Dict[str, str], Any]:
+        self.build_bodies.append(payload)
+        group = self._build_group(payload["group"])
+        if group is None:
+            return 400, {}, {"code": "bad_request"}
+        b = self._last_build(group, payload["url"])
+        if b is not None and b["status"] != "failed" and not (b["status"] == "empty" and payload["force"]):
+            return 202, {}, {"id": b["id"], "status": b["status"], "deduped": True}
+        if self.credits is not None and self.credits <= 0:
+            return 402, {}, {"code": "insufficient_credits"}
+        bid = uuid.uuid4().hex
+        self.builds[bid] = {"id": bid, "status": "queued", "credits_used": None, "url": payload["url"], "group": group,
+                            "body": payload, "page_key": None}
+        return 202, {}, {"id": bid, "status": "queued", "deduped": False}
+
+    def _make(self, build: Dict[str, Any]) -> None:
+        made = self.build_maker(build["body"]) if build["status"] == "queued" else "queued"
+        if made == "queued":
+            return
+        if not isinstance(made, dict):
+            build.update(status="failed" if made == "failed" else "empty", credits_used=0 if made == "failed" else 2)
+        else:
+            url = build["url"]
+            key, job = page_base(url) + "#" + handle_of(url + build["id"]).partition("#")[2], build["id"]
+            body = json.loads(json.dumps(made))
+            body["meta"].update({"id": uuid.uuid4().hex, "cause": {"kind": "extract", "job_id": job}})
+            body["page"].update({"key": key, "url": url, "domain": key.split("/")[0]})
+            self._add_extraction(key, url, None, job, body, _now_z())
+            self._member(key, build["group"])
+            build.update(status="done", credits_used=10, page_key=key)
+        self.credits_spent += build["credits_used"]
 
     def _page_of_map(self, map_id: Any) -> Optional[str]:
         for key, live in self.live.items():

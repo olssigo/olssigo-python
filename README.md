@@ -49,7 +49,7 @@ Four things, each with one job:
 | `olssigo.group(…)` → `PageSet` of `Page` | the pages and their maps. A page gives `url` and `hints` before you fetch |
 | `page.read(…)` → `Reading` | the verdict, the rows, the problems, and what to try next |
 
-`page.read()` never calls the server and never fetches. A broken page is not an exception: it is `reading.verdict`.
+`page.read()` never calls the server, and the SDK never fetches your pages. A broken page is not an exception: it is `reading.verdict`.
 
 `Olssigo(api_key, cache=…)` — `cache` is where maps are kept (`~/.olssigo` by default, or another folder, or
 `MemoryCache()` for nothing on disk). The SDK reads no environment variables: pass the key from wherever you keep
@@ -74,6 +74,53 @@ pages.refresh()                              # what changed in the extension —
   read is your call.
 - `Page.from_map(map)` reads with a map file you keep (the JSON, as a `dict`), with no server.
 - A `PageSet` is iterated, indexed and `len()`-ed; to look pages up by ID, make your own `{page.id: page}`.
+
+## First maps from code
+
+For a few sites, scan them in the extension: it is easier, and you see what each map holds. For a long list of addresses,
+your code can make the maps. First turn on **Allow the SDK to make and rebuild maps** on the console's API key page (off by
+default; each map spends credits like a scan).
+
+Start from [`build_from_list.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/build_from_list.py),
+the whole script for a txt or csv file. In short, it does this:
+
+```python
+from olssigo import BuildReason
+
+urls = ["https://example.com/news", "https://example.com/board?code=notice"]     # your list: a file, a database
+pages = olssigo.group("grp_...", rules=Rules(core=("title", "date")))
+
+for url in pages.missing(urls):                          # the addresses with no map, and none being made
+    tab.goto(url)                                        # your code opens each one in your browser
+    result = pages.build(tab.evaluate(pages.capture_script()), url=url)     # back once the server has taken it
+    if result.reason == BuildReason.NO_CREDITS:
+        break
+for sent in pages.build_status(urls):                    # what became of the ones sent within a day
+    print(sent.url, sent.status, sent.credits)
+```
+
+- `build()` does not wait for the map. The server makes it, in half a minute or so (in a few minutes when the model has to
+  start first), whether your script still runs or not. Run the script again, by hand or every hour: `build_status()` says
+  how far it is, and a new map is among the pages loaded.
+- To add a site, add a line. An address whose map is there or being made is not opened, and nothing is sent for it. The same
+  address in the same group is made once, however many machines send it.
+- `result.status` is `pending` (taken) or `skipped` (`result.reason` says why). `build_status()` gives `pending` ·
+  `created` · `nothing_found` · `failed`, and the credits spent. What happens to one page is never an exception.
+- The server keeps a few of your pages in line at a time. With the line full, `build()` waits for a place.
+- An address that does not open is your browser's exception: catch it, or every run stops at that address. Open each one in
+  a tab of its own — in Playwright, a tab whose address did not open fails on the next one too.
+- Playwright's `evaluate()` has no time limit: a page whose own script never ends holds your loop. `build_from_list.py`
+  does all three, with a minute for each page.
+- Run the script once the page's list is on the screen. It waits for the page to stop changing, not for a list the page is
+  still fetching: with Playwright, `tab.wait_for_load_state("networkidle")` before it.
+- `pages.capture_script()` is for `build()` only: besides what a rebuild needs, it asks the site for `robots.txt` and
+  scrolls the window to the bottom once and back.
+- `check_robots(url)` says whether a site's `robots.txt` disallows an address, before you open it. `build()` does not ask.
+- `build()` measures what a scan in the extension measures by default. Two things differ:
+  [`page.hints`](https://github.com/olssigo/olssigo-python/blob/main/docs/guide.md#pagehints).
+
+What each case costs, and every status and reason:
+[First maps from code](https://github.com/olssigo/olssigo-python/blob/main/docs/guide.md#first-maps-from-code).
 
 ## Reading
 
@@ -123,7 +170,7 @@ no identity: choose your own key — a link column if it is a real address, othe
 |---|---|---|
 | `ok` · `degraded` | the map fits (`degraded`: fields went empty, the count changed a lot, or a unit no rebuild could fix does not read) | use the data |
 | `stale` | the map no longer fits | rescan it in the extension, or rebuild it (below) |
-| `needs_browser` | the plain HTML has no records — the page is drawn by scripts | fetch with a browser (`try_browser`) |
+| `needs_browser` | the HTML does not hold the map's list — scripts draw it, or it comes only with cookies | fetch with a browser (`try_browser`), or with your cookies |
 | `blocked` | 403 · 429 · 503, a challenge page, or a page much smaller than the map's | change how you fetch; wait `retry_after` |
 | `gone` · `unavailable` | 404 · 410 / 500 · 502 · 504 | remove the page / try later (`retry_after`) |
 | `moved` | redirected away from the page | check the address or sign-in |
@@ -137,6 +184,7 @@ compare equally:
 | `Verdict` | `reading.verdict` · `unit.verdict` | `OK` · `DEGRADED` · `STALE` · `NEEDS_BROWSER` · `BLOCKED` · `GONE` · `UNAVAILABLE` · `MOVED` · `NO_MAP` |
 | `ProblemKind` · `Area` | `problem.kind` · `problem.area` | e.g. `FIELD_MISS` · `FIELDS_EMPTY` · `NO_RECORDS` · `PAGER_GONE` — every kind is in the guide |
 | `RebuildStatus` · `RebuildReason` | `result.status` · `result.reason` · `rebuild_skip.reason` | below |
+| `BuildStatus` · `BuildReason` | `result.status` · `result.reason` of `pages.build()` | "First maps from code" |
 | `RebuildUnit` · `LeftOutReason` | `result.units[key]` · `result.left_out[key]` | `KEPT` · `FIXED` · `UNFIXED` · `ADDED` · `NOT_READ` · `CORE_LOST` |
 | `Adopt` · `SmallImages` | `RebuildRules(adopt=…)` · `FieldRules(small_images=…)` | below |
 | `UnitKind` · `EventKind` | `scan.units[].kind` · `event.kind` | `LIST` · `RECORD` · every event in the guide |
@@ -253,7 +301,7 @@ for page in olssigo.group("grp_...", rules=rules):
     save(reading.rows())
 ```
 
-- Two switches, both needed: `RebuildRules` in your rules, and **Allow the SDK to rebuild maps** in the console (off
+- Two switches, both needed: `RebuildRules` in your rules, and **Allow the SDK to make and rebuild maps** in the console (off
   by default). With only the first, every rebuild is `skipped` with `server_off`.
 - `reading.should_rebuild` asks nothing and opens nothing. When it is `False`, `reading.rebuild_skip.reason` says why:
   `off` · `not_broken` · `interval` · `already_tried` · `blocked` · `offline` — the checks made here, before
@@ -349,6 +397,9 @@ print(hints.delay, hints.robots)                   # seconds between requests (N
 `page.scan` says what reading gives — the units, their fields and columns, the record counts at the scan, where each
 unit was on the page — e.g. to make your tables before the first run.
 
+A page that needs a sign-in or other cookies: fetch it with them in your own code and pass what came back —
+[Pages that need your cookies](https://github.com/olssigo/olssigo-python/blob/main/docs/guide.md#pages-that-need-your-cookies).
+
 ## Errors
 
 A broken page is a verdict, not an exception. Exceptions are for the connection and wrong arguments:
@@ -356,6 +407,7 @@ A broken page is a verdict, not an exception. Exceptions are for the connection 
 - `group()` · `pages()` · `refresh()`: `olssigo.errors.KeyRejected` (a wrong or rotated key),
   `ServerUnavailable` (no answer and nothing cached — with a cache, the cached maps and a `cached_maps` event),
   `ServerMismatch` (a server older than this SDK).
+- `pages.build()`: `KeyRejected` and `ServerMismatch`; whatever happens to the page is in its result.
 - `page.revert()`: `RevertRefused` (`reason`: `not_sdk_map` · `server_off` · `not_found` · `offline`).
 - `Page.from_map()` of a map newer than this SDK reads: `UnknownMapVersion`.
 - A wrong argument: `ValueError` or `TypeError` — a group that does not exist, a name more than one group has, a
@@ -383,8 +435,8 @@ logging.getLogger("olssigo").addHandler(MySlackHandler(level=logging.WARNING))  
 ## Threads and processes
 
 `page.read()` asks the server nothing and waits on nothing: call it from threads, asyncio or other processes. Only
-loading and the rebuild calls send requests. An `Olssigo`, a `PageSet` and a `Page` may be shared by threads and
-passed to another process with what they loaded (and the API key — do not pickle them to a file).
+loading, `missing()`, `build()`, `build_status()` and the rebuild calls send requests. An `Olssigo`, a `PageSet` and a `Page`
+may be shared by threads and passed to another process with what they loaded (and the API key — do not pickle them to a file).
 
 ```python
 import asyncio
@@ -411,16 +463,19 @@ the fetched HTML with `status` and `headers`, and send the `Reading` back — it
 | `group()` · `pages()` the first time | the page list (one request per 300 pages), then the map files, 100 a request |
 | again, and `refresh()` | none within the interval the server sets; after it, one request for what changed, and the new map files |
 | `page.read()` · `hints` · `scan` · `map` · `capture_script()` · `find()` | none |
+| `pages.missing()` | none when every address has a map; else one for what was sent within a day, one for what changed, and the new map files. Your addresses are not sent |
+| `pages.build()` · `pages.build_status()` | one each |
+| `check_robots()` | none — one to the site's `robots.txt`, once a day |
 | `reading.rebuild()` · `result.adopt()` · `page.revert()` | their own |
 
 What you read never goes to the server.
 
 ## What it does not do
 
-- Fetch pages, drive a browser, click, scroll or wait. Fetching is yours; the capture script runs where your code
-  runs it.
+- Fetch pages, sign in, keep cookies, drive a browser, click, scroll or wait. Fetching is yours; the capture script
+  runs where your code runs it.
 - Get past bot protection, or suggest a way past it.
-- Store your data, schedule runs, or rebuild a map by itself. Alerts are yours too — through the logger, above.
+- Store your data, schedule runs, or make or rebuild a map by itself. Alerts are yours too — through the logger, above.
 - Judge a fetch that failed (a timeout, no answer): there is nothing to read — that is your code's to handle.
 
 ## Examples
@@ -432,6 +487,7 @@ What you read never goes to the server.
 | [`with_asyncio.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/with_asyncio.py) | many pages at once with httpx, each site's delay kept |
 | [`with_processes.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/with_processes.py) | fetched pages read in a process pool |
 | [`with_scrapy.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/with_scrapy.py) | a Scrapy spider: start requests from your pages, next pages with the same page |
+| [`build_from_list.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/build_from_list.py) | first maps for the addresses of a txt or csv file, with a limit on what one run spends |
 | [`fetch_hints.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/fetch_hints.py) | plain HTTP or a browser per page, as its hints say, with each site's delay |
 | [`choose_units.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/choose_units.py) | one rule for every page: the units to read chosen from the scan, the tables made first |
 | [`events.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/events.py) | events to people (a logging handler) and to your code (`reading.events`) |

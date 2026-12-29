@@ -11,20 +11,21 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from olssigo.advice import advise
 from olssigo.clock import parse_utc, utc_text
-from olssigo.constants import (AdviceKind, Area, LeftOutReason, RebuildReason, RebuildStatus, RebuildUnit, UnitKind,
-                               Verdict)
+from olssigo.constants import (AdviceKind, Area, BuildReason, BuildStatus, LeftOutReason, RebuildReason,
+                               RebuildStatus, RebuildUnit, UnitKind, Verdict)
 from olssigo.place import UnitPlace
 from olssigo.problems import Problem
 from olssigo.reader import Document, Result, _node, _retry_after
 from olssigo.response import ORDER as RESPONSE_WORDS
 
-__all__ = ["Reading", "UnitReading", "RebuildResult", "RebuildSkip", "LastRebuild", "reading_of", "no_map",
-           "rebuilt", "USABLE"]
+__all__ = ["Reading", "UnitReading", "RebuildResult", "BuildResult", "RebuildSkip", "LastRebuild", "reading_of",
+           "no_map", "rebuilt", "USABLE"]
 
 FORMAT = "olssigo.reading/1"
 #: Verdicts whose data may be used — `reading.usable`.
 USABLE = (Verdict.OK, Verdict.DEGRADED)
-_NEEDS_BROWSER = "the plain HTML has no records for this map — fetch it with a browser and pass rendered=True"
+_NEEDS_BROWSER = ("the plain HTML has no records for this map — fetch it with your cookies if the page needs them, "
+                  "or with a browser and pass rendered=True")
 
 
 @dataclass(frozen=True)
@@ -304,6 +305,41 @@ class RebuildResult:
                 "units": {k: v.value for k, v in self.units.items()} if self.units is not None else None,
                 "left_out": {k: v.value for k, v in self.left_out.items()}, "resumed": self.resumed,
                 "events": [e.to_dict() for e in self.events]}
+
+    def to_json(self, **kwargs: Any) -> str:
+        kwargs.setdefault("ensure_ascii", False)
+        return json.dumps(self.to_dict(), **kwargs)
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    """One `pages.build()`, or one address of `pages.build_status()` — what happened, as values.
+
+    - `status` (`BuildStatus`): `pending` (taken, the map is being made) · `created` (the map was made —
+      `pages.refresh()` brings it in) · `nothing_found` (no list and no record: no map) · `failed` (the service could
+      not make it) · `skipped` (not sent, or not taken — `reason`, a `BuildReason`; `build()` only).
+    - `url`: the address you gave, as you gave it. `final_url` · `http_status` · `title`: the screen that was open —
+      whether it is a sign-in page the SDK does not know; its title tells you. None from `build_status()`: the screen is
+      not kept.
+    - `credits`: spent, as the server counts them — 0 when `build()` was given an earlier one's result. None when not
+      known: still being made, or `skipped` with `server` — it did not answer and may have taken the page.
+    - `code`: with `reason` `refused`, the server's error code.
+    - `events`: the one `build` event, whose `data` is `to_dict()` — so `to_dict()` leaves `events` out. Empty from
+      `build_status()`."""
+    status: BuildStatus
+    reason: Optional[BuildReason] = None
+    url: str = ""
+    final_url: Optional[str] = None
+    http_status: Optional[int] = None
+    title: Optional[str] = None
+    credits: Optional[int] = None
+    code: Optional[str] = None
+    events: Tuple[Any, ...] = ()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"status": self.status.value, "reason": self.reason.value if self.reason else None, "url": self.url,
+                "final_url": self.final_url, "http_status": self.http_status, "title": self.title,
+                "credits": self.credits, "code": self.code}
 
     def to_json(self, **kwargs: Any) -> str:
         kwargs.setdefault("ensure_ascii", False)

@@ -3,12 +3,13 @@
     pip install olssigo playwright && python -m playwright install chromium
     python with_playwright.py
 
-Rebuilding is on in the rules below (`RebuildRules`), and needs "Allow the SDK to rebuild maps" turned on in the
-console's API key page — a rebuild costs what a scan costs. Without it a rebuild is `skipped` (`server_off`).
+Rebuilding is on in the rules below (`RebuildRules`), and needs "Allow the SDK to make and rebuild maps" turned on in
+the console's API key page — a rebuild costs what a scan costs. Without it a rebuild is `skipped` (`server_off`).
 
 `reading.should_rebuild` says whether a rebuild would go: a unit is broken, the page was not rebuilt within a day,
 and its broken units were not tried lately. A rebuild fixes only the units that do not read; a unit it cannot fix is
-left out of the page's verdict and not sent again for 30 days. A rebuild still `pending` is taken up by the next run.
+not sent again for 30 days, and `reading.needs_rescan` says when it is missing. A rebuild still `pending` is taken up
+by the next run.
 
 The SDK never drives the browser: your code runs `page.capture_script()` in the tab and gives the SDK what it returned.
 """
@@ -63,6 +64,8 @@ def scrape(olssigo, tab):
         save(page, reading.rows())                          # the units that read (ok · degraded)
         if not reading.usable:
             log(page.name or page.id, reading.verdict, [p.text for p in reading.problems])
+        elif reading.needs_rescan:                          # a unit no rebuild could fix is missing
+            log(page.name or page.id, "scan again", [p.text for p in reading.problems])
 
 
 if __name__ == "__main__":

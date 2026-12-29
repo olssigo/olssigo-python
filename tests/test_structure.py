@@ -16,7 +16,7 @@ THIRD_PARTY = {"selectolax"}
 #: Modules that open connections. Only the modules in `NETWORK_ALLOWED` may import them.
 NETWORK = {"urllib", "http", "socket", "ssl", "requests", "httpx", "aiohttp", "ftplib", "smtplib"}
 #: Package modules allowed to use the network.
-NETWORK_ALLOWED = {"client.py", "wire.py", "maps.py", "rebuilding.py"}
+NETWORK_ALLOWED = {"client.py", "wire.py", "maps.py", "rebuilding.py", "robots.py"}
 
 
 def modules():

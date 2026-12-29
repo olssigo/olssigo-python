@@ -40,7 +40,8 @@ def _pager(kind: Any) -> Optional[PagerKind]:
 class FetchHints:
     """How the page was fetched when its map was made — hints for your fetching (`page.hints`).
 
-    Measured once, in the map maker's browser: from your address or region it may differ. The SDK never fetches.
+    Measured once, in the map maker's browser: from your address or region it may differ. The SDK never fetches your
+    pages.
 
     - `browser`: True — fetch with a browser (a list or a field was not in the plain HTML, or the page is drawn by
       scripts); False — a plain request had everything; None — not measured.

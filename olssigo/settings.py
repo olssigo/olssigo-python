@@ -44,7 +44,7 @@ API_URL = "https://api.olssigo.com"
 LOCAL_HOSTS = re.compile(r"localhost|127\.0\.0\.1|::1|[^.:]+|.+\.(?:localhost|test|invalid)")
 #: Seconds to wait for one server answer.
 HTTP_TIMEOUT_SECONDS = 30.0
-#: Seconds between two map-file download requests, so a large first load does not exhaust the shared server throttle.
+#: Seconds between two map-file download requests.
 BODY_FETCH_INTERVAL_SECONDS = 0.5
 #: Map files asked for in one download request (the server's limit).
 BATCH_MAPS_MAX = 100
@@ -87,7 +87,8 @@ EVENT_LEVELS = {
     # your run reads left the list
     **{kind: "warning" for kind in ("cached_maps", "rebuild_rejected", "rebuild_skipped", "rebuild_unchecked",
                                      "viewport_mismatch", "link_not_address", "other_page", "map_adopted",
-                                     "map_not_loaded", "throttled", "map_too_new", "rebuild_left_out", "page_removed")},
+                                     "map_not_loaded", "throttled", "map_too_new", "rebuild_left_out", "page_removed",
+                                     "build")},
     **{kind: "info" for kind in ("spare_used", "map_refreshed", "rebuild_submitted", "rebuild_resumed", "rebuild_ready",
                                   "map_reverted", "read_without", "vendor_seen")},
 }
@@ -127,5 +128,36 @@ CAPTURE_RAW_TIMEOUT_SECONDS = 15.0
 CAPTURE_RAW_MAX_BYTES = 4 * 1024 * 1024
 #: Most elements in the cookie-less page's structure (same as the browser extension); past it none is sent.
 CAPTURE_RAW_MAX_ELEMENTS = 200000
+
+# ── Making a first map ────────────────────────────────────────────────────────────────────────────────────────
+#: How many times `pages.build()` asks again for a place when the account's line is full — the server says when, about
+#: every 30 seconds. Past it the page is `skipped` (`busy`). Long enough for a model that has to start first.
+BUILD_LINE_RETRIES = 15
+#: Script addresses of the page the capture script looks at for bot protection (same as the browser extension).
+CAPTURE_SCRIPTS_MAX = 200
+#: How the capture script of a first map moves the window to the bottom once and back, to see whether more records come
+#: (same as the browser extension): milliseconds it watches, tags that are no records, the least it must be able to
+#: move, and how long and how closely it puts the window back.
+CAPTURE_SCROLL = {
+    "ms": 2500, "skipTags": ["script", "style", "iframe", "ins", "link", "noscript", "template"], "minScrollPx": 10,
+    "restoreMs": 500, "restoreTries": 3, "restoreSlackPx": 4, "steadyFrames": 2, "frameMs": 50,
+}
+#: Longest text and address the server takes in the page's facts; a longer one is left out (an address: its query).
+FACT_TEXT_MAX_CHARS = 512
+FACT_URL_MAX_CHARS = 8192
+#: Longest wait between requests taken from a robots.txt `Crawl-delay`, in seconds (same as the browser extension).
+CRAWL_DELAY_MAX_SECONDS = 3600
+
+# ── robots.txt (`check_robots`) ───────────────────────────────────────────────────────────────────────────────
+#: Seconds to wait for a site's robots.txt.
+ROBOTS_TIMEOUT_SECONDS = 15.0
+#: Seconds a robots.txt is kept in this process before it is asked for again: a day.
+ROBOTS_KEEP_SECONDS = 24 * 60 * 60
+#: How much of a robots.txt is read — the first 500 KiB, as search engines do.
+ROBOTS_MAX_BYTES = 500 * 1024
+#: Redirects followed to a robots.txt.
+ROBOTS_REDIRECTS_MAX = 5
+#: Longest rule; a longer one is no rule.
+ROBOTS_RULE_MAX_CHARS = 2048
 #: Shape of a Page ID (`pg_` and 32 lowercase hex); anything else given as a page is treated as an alias.
 PAGE_ID = re.compile(r"pg_[0-9a-f]{32}")

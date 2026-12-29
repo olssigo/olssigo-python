@@ -1,8 +1,8 @@
 """`Olssigo` — the connection to the service, and the only part of the SDK that talks to the server.
 
 `group()` · `pages()` load the page list and map files into the cache and give a `PageSet`; its pages read what you
-fetched without the server. Only loading, `reading.rebuild()`, `result.adopt()` and `page.revert()` send requests. The
-HTML you read is never sent.
+fetched without the server. Only loading, `pages.missing()`, `pages.build()`, `reading.rebuild()`, `result.adopt()` and
+`page.revert()` send requests. The HTML you read is never sent.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import pickle
+import re
 import threading
 from datetime import datetime, timedelta
 from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union,
@@ -22,18 +23,21 @@ from typing import (Any, Callable, Dict, Iterable, Iterator, List, Mapping, Opti
 import urllib.parse
 
 from olssigo import settings
+from olssigo.building import _Builds, said
 from olssigo.cache import DiskCache
 from olssigo.clock import parse_utc, utc_now, utc_text
-from olssigo.constants import Adopt, MapRole, RebuildReason, RebuildStatus, Verdict
+from olssigo.constants import Adopt, BuildStatus, MapRole, RebuildReason, RebuildStatus, Verdict
 from olssigo.errors import NoCredits, RevertRefused, ServerUnavailable
 from olssigo.events import Event
 from olssigo.moved import METHODS, arguments_moved, method_gone
 from olssigo.maps import Map, MapLike, _home, _identity, _keep_rebuild, _Maps
+from olssigo.page_key import page_params
 from olssigo.pages import Page, PageSet, _rules
 from olssigo.reader import newer_version, only_units, too_new, unit_keys, without_pagination
 from olssigo.rebuilding import Refused, _Rebuilds
 from olssigo.rescan import KeepCore
-from olssigo.results import LastRebuild, Reading, RebuildResult, RebuildSkip, no_map, reading_of, reason_of, rebuilt
+from olssigo.results import (BuildResult, LastRebuild, Reading, RebuildResult, RebuildSkip, no_map, reading_of,
+                             reason_of, rebuilt)
 from olssigo.rules import Rules, switch_fields
 from olssigo.spares import choose_spare
 from olssigo.store import _Cache
@@ -74,6 +78,8 @@ def _public(call: _F) -> _F:
             raise err.public() from None
     return cast(_F, guarded)
 
+#: The user name and password of an address — never in a log line.
+_USERINFO = re.compile(r"//[^/?#]*@")
 # an event's level (`settings.EVENT_LEVELS`) → logging level
 _LEVELS = {"info": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
 
@@ -157,6 +163,7 @@ class Olssigo:
         self._calls = threading.local()
         self._maps = _Maps(self)
         self._rebuilds = _Rebuilds(self, self._maps)
+        self._builds = _Builds(self._wire, self._rebuilds, self._warning)
         self._given = dict(base_url=url, cache=cache, transport=transport, timeout=timeout)
 
     def __getstate__(self) -> Dict[str, Any]:
@@ -209,10 +216,33 @@ class Olssigo:
 
     # ── for PageSet · Page · Reading · RebuildResult ────────────────────────────────────────────────────────────────
     @_public
-    def _load(self, target: Tuple[str, Any]) -> Tuple[List[Dict[str, Any]], List[Event]]:
+    def _load(self, target: Tuple[str, Any], now: bool = False) -> Tuple[List[Dict[str, Any]], List[Event]]:
         with self._call() as events:
-            lines = [_line_of(line, home) for line, home in self._maps.lines(target)]
+            lines = [_line_of(line, home) for line, home in self._maps.lines(target, now=now)]
         return lines, list(events)
+
+    def _page_params(self, page: Page) -> List[str]:
+        """The query names that hold the page number in the page's map — its saved address leaves them out."""
+        line = self._maps.line_of_page(page.id) if page.id else None
+        the_map = self._maps.map_of_line(line) if line is not None else None
+        lists = (the_map.raw.get("extract") or {}).get("lists") or [] if the_map is not None else []
+        return [name for lst in lists for pager in lst.get("paginations") or []
+                for name in page_params((pager.get("url_pattern") or {}).get("template"))]
+
+    @_public
+    def _build_script(self) -> str:
+        return self._builds.capture_script()
+
+    @_public
+    def _build(self, captured: Mapping[str, Any], url: str, group: str, exists: bool, force: bool) -> BuildResult:
+        with self._call() as events:
+            result = self._builds.build(captured, url, group, exists=exists, force=force)
+            self._event("build", None, (said(result.to_dict()),), data=result.to_dict())
+        return dataclasses.replace(result, events=tuple(events))
+
+    @_public
+    def _builds_sent(self, group: str) -> Dict[str, Tuple[BuildStatus, Optional[int]]]:
+        return self._builds.sent(group)
 
     def _line(self, page: Page) -> Mapping[str, Any]:
         """The page's line as loaded now — a rebuild may have given it another map."""
@@ -668,7 +698,8 @@ class Olssigo:
             gathered.append(event)
         level = _LEVELS[settings.EVENT_LEVELS.get(event.kind, "warning")]
         if log.isEnabledFor(level):
-            who = event.alias or event.page_id or (f"map {event.map_id}" if event.map_id else "-")
+            who = event.alias or event.page_id or (f"map {event.map_id}" if event.map_id else None) or \
+                _USERINFO.sub("//", event.data.get("url") or "") or "-"
             where = f" [{event.unit}]" if event.unit else ""
             log.log(level, "%s %s%s: %s", event.kind, who, where, "; ".join(event.reasons) or "-")
 

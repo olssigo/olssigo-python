@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0
+
+- **First maps from code.** `pages.missing(urls)` gives the addresses of your list that have no map yet, and
+  `pages.build(captured, url=…)` sends one, from what `pages.capture_script()` returned in your browser, to have its map
+  made. It is back once the server has taken it; `pages.build_status(urls)` says what became of the ones sent within a day.
+  The map goes into the group you loaded and costs what a scan costs. What happened is a `BuildResult` (`BuildStatus` ·
+  `BuildReason`), never an exception, and one `build` event. The example `build_from_list.py` does it for a txt or csv file.
+- It needs the console's switch, now named **Allow the SDK to make and rebuild maps**. It is the same switch: if you
+  turned it on for rebuilding, it is on for this too. Nothing is made unless your code calls `build()`.
+- `check_robots(url)`: what a site's `robots.txt` says of an address, before you open it (`RobotsCheck`).
+- A rebuild can be `skipped` with `RebuildReason.BUSY`: the server keeps a few of your pages in line, builds and rebuilds
+  together, and none came free. It was `server` before.
+- `pages.refresh()` asks at once after `build_status()` told of a map the set does not have. Reading is as before.
+- The capture script reads the text of pages that define their own `Node` (old tree menus) and works on ones that define
+  their own `Set`. On the first a rebuild's capture had no text, on the second the script stopped.
+
+## 0.5.6
+
+- **A page can now be `ok` where it was `needs_browser`.** The scan looks for a page's lists in its plain HTML, fetched
+  without cookies. A list it did not find there made every plain read `needs_browser`, even when the HTML you passed
+  held the whole list — because you fetched it with your cookies, or because the site sends it now. Such HTML now gets
+  the usual verdict. A list that is missing, or has fewer than half of the scan's records, is `needs_browser` as
+  before.
+- The `needs_browser` problem names cookies too.
+- The guide has a new part: "Pages that need your cookies".
+
 ## 0.5.5
 
 - A rebuild that cannot fix a unit may add the one that took its place on the page: `RebuildUnit.ADDED` in
