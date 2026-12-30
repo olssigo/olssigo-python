@@ -34,8 +34,12 @@ Fit these lines into the code the user has. Their fetching, retries, delays, sch
 
 ## When the user asks about Olssigo itself
 
-- **To start**, the user installs the extension and signs in ([how][start]), scans each page, puts the pages in a group and
-  copies its ID, and makes an API key. Then `pip install olssigo`.
+- **To start**, the user signs in on the [account page][account] with a Google account and makes an API key. Then
+  `pip install olssigo`, and a map of each page, in one of two ways:
+  - with the browser extension ([how][start]): scan each page, put the pages in a group, copy its ID. Easier for a few pages,
+    and the user sees what each map holds.
+  - without the extension: code makes the maps in the group `"default"` ([below](#maps-for-a-list-of-addresses)). Making
+    groups, renaming fields and turning a list off for good still need the extension.
 - **Cost**: reading uses no credits; making a map does. Every account gets credits each week: [how many][credits].
 - **What leaves the machine**: reading sends nothing. Making a map sends what the page shows, personal details included, but
   not cookies or what is typed in fields. For an internal page, the user asks its owner first. [More][privacy].
@@ -67,6 +71,7 @@ Give no price, limit or accuracy that you have not read at these links.
 - **A value is on the page but not in the rows**: look at `page.scan` first. The field may be off (`f["off"]`), or be there
   under a name such as `text_3`. [What to check][missing].
 - **Only one of a page's lists is wanted**: the user turns the others off in the extension's dashboard. No code changes.
+  Without the extension, choose it in code: [`units=`][rules].
 - **`core` is the fields the user cannot do without**, two or three of them. A page uses the ones its map has. Another field
   that goes empty gives no verdict; it is in `reading.outside_core`.
 - **A page that no longer reads is a verdict, not an exception.** `reading.rows()` has only what still reads, so save it
@@ -102,19 +107,19 @@ between requests to its site.
 - **`force=True` passes the once-a-day guard.** Leave it out, unless the user asks for it.
 - **`result.adopt()` and `page.revert()` change which map the account uses.** So does `RebuildRules(adopt=…)` with anything
   but `Adopt.NEVER`, the default. Say so when you choose it.
-- **Some steps only the user can do**: scan a page in the browser extension, make an API key, and turn on **Allow the SDK to
-  make and rebuild maps** on their account's API key page at olssigo.com. Tell them which one is
-  needed.
+- **Some steps only the user can do**: sign in, make an API key, turn on **Allow the SDK to make and rebuild maps** on the
+  [API key page][key], and scan a page in the extension. Tell them which one is needed.
 - **The API key is a secret.** Read it from the environment or a secret store. Do not write it into code, print it or
   commit it.
 
 ## Maps for a list of addresses
 
-For a few pages, suggest scanning them in the extension: it is easier, and the user sees what each map holds. For many:
+For many pages, or for a user without the extension. The user turns on **Allow the SDK to make and rebuild maps** first.
 
 ```python
 from olssigo import BuildReason, BuildStatus, RobotsState, check_robots
 
+pages = olssigo.group("default", rules=rules)                # the new maps go here: "default", or a group's ID
 MAX_NEW = 5                                                  # what one run may spend: the user decides
 sent = 0
 for url in pages.missing(urls):                              # no map yet, and none being made
@@ -134,6 +139,7 @@ for made in pages.build_status(urls):                        # what became of th
 
 - `build()` does not wait for the map, and the script need not either. Run it again later: `missing()` leaves out what was
   sent, and the new maps are among the pages loaded.
+- Make the maps first, and write the code that stores rows once they are made: only then are the field names known.
 - A page where nothing is found still uses some credits, and after a day its address is sent again: tell the user to take it
   off the list.
 - Catch the browser's error for an address that does not open, and go on with the next one in a new tab.
@@ -174,6 +180,8 @@ Read the page you need. [By task][docs] · [loading, cache, threads][loading] ·
 [readings, problems][reading] · [rules][rules] · [first maps][first] · [rebuilding][rebuilding] ·
 [constants, events, errors][reference]. What changed: [changelog][changes].
 
+[account]: https://olssigo.com/account/index.html
+[key]: https://olssigo.com/account/api-key.html
 [start]: https://olssigo.com/docs/getting-started.html
 [credits]: https://olssigo.com/docs/plans.html
 [privacy]: https://olssigo.com/docs/data.html

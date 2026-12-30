@@ -46,18 +46,14 @@ A map holds places, not the page's data. A model makes it, so it can be wrong or
 with the page. How often it is right was measured for [Hana 1.1](https://olssigo.com/blog/hana-1-1-benchmark.html); the
 model in service may be newer.
 
-You make a map in either of two ways: scan the page with the browser extension, or
-[send it from code](#maps-from-code).
-
 ## Before you start
 
-1. Install the [extension and sign in](https://olssigo.com/docs/getting-started.html). It needs Chrome 140 or later and
-   a Google account.
-2. Open a page you want to read and scan it. Its map is saved to your account. Put the page in a group in
-   the extension's dashboard, and take the group's ID (`grp_…`) with **Copy group ID** in the group's **⋯** menu.
-3. Make an API key (`olg_…`) on the [API key](https://olssigo.com/account/api-key.html) page of your account. It is shown
-   once. It is a secret: in your own code, read it from the environment.
-4. Install the SDK. Python 3.10+, one dependency (selectolax, an HTML5 parser):
+**1. An account and an API key.** Sign in with a Google account on your [account
+page](https://olssigo.com/account/index.html); the first sign-in creates the account. Make a key (`olg_…`) on its [API
+key](https://olssigo.com/account/api-key.html) page. It is shown once. It is a secret: in your own code, read it from the
+environment.
+
+**2. The SDK.** Python 3.10+, one dependency (selectolax, an HTML5 parser):
 
 ```
 pip install olssigo
@@ -65,6 +61,14 @@ pip install olssigo
 
 It does not fetch pages. Fetch with what you already use: requests, httpx, Scrapy, a browser. The examples here use
 requests, and Playwright for pages that need a browser; install either only if you need it.
+
+**3. A map of each page you want to read.** There are two ways to make one:
+
+- **With the browser extension.** Easier for a few pages, and you see what each map holds. [Install
+  it](https://olssigo.com/docs/getting-started.html) (Chrome 140 or later), open a page and scan it. Put the page in a group
+  in the extension's dashboard, and take the group's ID (`grp_…`) with **Copy group ID** in the group's **⋯** menu.
+- **Without the extension.** Your code sends each page from your own browser: [Maps from code](#maps-from-code). The maps go
+  into the group `"default"`, which every account has.
 
 **What it costs.** Reading uses no credits, however often you read. Making a map does: a scan, a map made from code, a
 rebuild. Every account gets credits each week. [Credits](https://olssigo.com/docs/plans.html) says how many, and what a scan
@@ -77,7 +81,8 @@ import requests
 from olssigo import Olssigo, Rules
 
 olssigo = Olssigo(api_key="olg_...")
-pages = olssigo.group("grp_...", rules=Rules(core=("title", "date")))     # the fields your code needs
+# a group's ID, or "default" · core: the fields your code needs
+pages = olssigo.group("grp_...", rules=Rules(core=("title", "date")))
 
 for page in pages:                                           # every page in the group
     reading = page.read(requests.get(page.url, timeout=30))  # you fetch, the SDK reads
@@ -133,18 +138,17 @@ A page that no longer reads is a verdict, not an exception. Compare with the con
 
 ## Maps from code
 
-For a few sites, scan them in the extension: it is easier, and you see what each map holds. Your code can make maps too,
-from a list of addresses. **Each map uses credits like a scan**, so see first how many your
-[credits](https://olssigo.com/docs/plans.html) cover. Turn on **Allow the SDK to make and rebuild maps** on your
-account's API key page first; it is off by default.
+Your code can make maps too, from a list of addresses. The extension is not needed. **Each map uses credits like a scan**,
+so see first how many your [credits](https://olssigo.com/docs/plans.html) cover. Turn on **Allow the SDK to make and rebuild
+maps** on your account's [API key](https://olssigo.com/account/api-key.html) page first; it is off by default.
 
 ```python
 from olssigo import BuildReason, BuildStatus
 
 # your list: from a file, a database
 urls = ["https://example.com/news", "https://example.com/board?code=notice"]
-# the new maps go into this group
-pages = olssigo.group("grp_...", rules=Rules(core=("title", "date")))
+# the new maps go into this group: "default", or a group's ID
+pages = olssigo.group("default", rules=Rules(core=("title", "date")))
 
 sent = 0
 for url in pages.missing(urls):                          # the addresses with no map, and none being made
@@ -165,6 +169,10 @@ for made in pages.build_status(urls):                    # what became of the on
 - An address that does not open raises your browser's exception, and on some pages `evaluate()` never comes back.
   [`build_from_list.py`](https://github.com/olssigo/olssigo-python/blob/main/examples/build_from_list.py) handles both:
   start from it.
+
+To see what a new map holds, look at
+[`page.scan`](https://github.com/olssigo/olssigo-python/blob/main/docs/rules.md#what-a-map-has-pagescan). Making groups,
+renaming fields and turning a list off for good are done in the extension.
 
 Every status, reason and cost: [First maps from
 code](https://github.com/olssigo/olssigo-python/blob/main/docs/first-maps.md).
