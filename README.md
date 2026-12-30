@@ -67,7 +67,7 @@ requests, and Playwright for pages that need a browser; install either only if y
 - **With the browser extension.** Easier for a few pages, and you see what each map holds. [Install
   it](https://olssigo.com/docs/getting-started.html) (Chrome 140 or later), open a page and scan it. Put the page in a group
   in the extension's dashboard, and take the group's ID (`grp_…`) with **Copy group ID** in the group's **⋯** menu.
-- **Without the extension.** Your code sends each page from your own browser: [Maps from code](#maps-from-code). The maps go
+- **Without the extension.** Your code sends each page from your own browser: [Maps from code](https://github.com/olssigo/olssigo-python#maps-from-code). The maps go
   into the group `"default"`, which every account has.
 
 **What it costs.** Reading uses no credits, however often you read. Making a map does: a scan, a map made from code, a
@@ -121,7 +121,7 @@ A page that no longer reads is a verdict, not an exception. Compare with the con
 |---|---|---|
 | `ok` | the map fits | use the rows |
 | `degraded` | a field you need went empty, or the number of records changed a lot | use the rows, and take a look |
-| `stale` | the page changed, and the map no longer fits | scan it again, or [rebuild the map](#when-a-site-changes) |
+| `stale` | the page changed, and the map no longer fits | scan it again, or [rebuild the map](https://github.com/olssigo/olssigo-python#when-a-site-changes) |
 | `needs_browser` | the HTML does not hold the list: scripts draw it, or it comes only with cookies | fetch with a browser, or with your cookies |
 | `blocked` | the site turned the request away, or showed another screen | change how you fetch; wait `reading.retry_after` |
 | `gone` · `unavailable` | 404 or 410 · 500, 502 or 504 | remove the page · try later |

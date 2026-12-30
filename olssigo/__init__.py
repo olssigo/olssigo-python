@@ -14,7 +14,7 @@ The SDK never fetches your pages and never runs a loop: your code fetches, store
 and says whether the map still fits (`reading.verdict`).
 """
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 from olssigo import errors  # noqa: E402
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1
+
+- Documentation only; the library is the same as 0.6.0. The README is new and shows how to start without the browser
+  extension. The details moved to a [guide by task](https://github.com/olssigo/olssigo-python/blob/main/docs/README.md),
+  and the repository has a
+  [skill for coding agents](https://github.com/olssigo/olssigo-python/blob/main/skills/olssigo/SKILL.md).
+
 ## 0.6.0
 
 - **First maps from code.** `pages.missing(urls)` gives the addresses of your list that have no map yet, and
