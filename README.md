@@ -2,11 +2,12 @@
 
 **Read many different websites with one loop.**
 
-Every site lays out its lists its own way, so a scraper usually grows one parser per site. With Olssigo, what differs from
+Every site builds its pages its own way, so a scraper usually grows one parser per site. With Olssigo, what differs from
 site to site is not in your code. It is in a **map**: a small JSON file for each page, a hint for reading it — where its
-lists are, which fields a record has, and how the page looked when the map was made.
+records are, which fields they have, and how the page looked when the map was made.
 
-It is for pages that hold lists of records: notices, news, job posts, products.
+It reads **records**: many of a kind in a list, such as notices, news, job posts and products, or one that stands on its
+own, such as a lead story. The HTML can be entirely different from page to page.
 
 - **Add a page by making its map.** The loop that reads it stays the same.
 - **Rows come out in one structure.** Fields have names such as `title`, `date`, `link` and `price`.
@@ -22,8 +23,8 @@ Looking for one thing? [What do you want to do?](https://github.com/olssigo/olss
 
 ## What a map looks like
 
-Olssigo's own model finds the lists, records and fields of a page as the browser draws it, and saves where they are.
-Shortened:
+Olssigo's own model finds the records of a page as the browser draws it, in lists or on their own, with their fields, and
+saves where they are. Shortened:
 
 ```json
 {
@@ -99,9 +100,9 @@ for page in pages:                                           # every page in the
  "title": "Opening hours change", "date": "2026.11.01", "link": "https://example.com/notice/101"}
 ```
 
-`list_key` and the columns starting with `_list` say which list the row is from. The rest are the map's fields. A
-field is named by what it is where the model can tell, and else `text`, `text_2` and so on; rename it in the dashboard, and
-your rows have the new name.
+`list_key` and the columns starting with `_list` say which list the row is from; a record on its own has a `list_key`
+too. The rest are the map's fields. A field is named by what it is where the model can tell, and else `text`, `text_2`
+and so on; rename it in the dashboard, and your rows have the new name.
 
 A row has no ID of its own: make one from values that do not change, such as the title and the link.
 

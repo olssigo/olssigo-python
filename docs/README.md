@@ -38,8 +38,8 @@ The common case comes first on each page, and the full tables after it.
 | | |
 |---|---|
 | scan | one press of **Scan page** in the extension: the model looks at the page and makes its map. **Rescan** makes a new one. A scan that is kept is an *extraction* |
-| map | the JSON file a scan makes for a page: where its lists and fields are, and how the page looked |
-| record · field | one item of a list, such as a notice · one value of it, such as its date |
+| map | the JSON file a scan makes for a page: where its records and fields are, and how the page looked |
+| record · field | one item, in a list or on its own, such as a notice or a lead story · one value of it, such as its date |
 | unit | one part of a page that a map reads: a list, or a single record |
 | box | one place a list appears. The same list can appear once in each section of a page |
 | group | pages you keep together, under one ID. Your code loads pages by group |

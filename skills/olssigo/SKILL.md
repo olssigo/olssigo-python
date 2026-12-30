@@ -7,8 +7,9 @@ license: Apache-2.0
 # Olssigo SDK
 
 A **map** is a small JSON file for one page, kept in the user's Olssigo account: a hint for reading that page — where its
-lists are and which fields a record has. The user's code fetches a page, and the SDK reads it with its map. What differs
-from site to site is in the maps, so the code has no part for any one site.
+records are and which fields they have. A record is one of many in a list, or one that stands on its own, such as a lead
+story. The user's code fetches a page, and the SDK reads it with its map. What differs from site to site is in the maps,
+so the code has no part for any one site.
 
 This is written for olssigo 0.6. If the installed version (`olssigo.__version__`) is older, suggest upgrading first.
 
